@@ -107,29 +107,40 @@ final class Worker implements Runnable {
      * The messages of one {@code receive}, split in key lanes (ADR-0016): lanes run in parallel, a lane in order,
      * and the next {@code receive} waits for all of them. With one lane, everything runs on this thread.
      */
+    /**
+     * Acks of the poll wait until every lane has finished, then go out together ({@code ackAll}). The leases stay
+     * open until that flush: closing one in the lane would drop it while a later message of the same poll still runs.
+     * Each lease covers the longest lane, because a short lane waits for the others before the flush.
+     */
     private void handleAll(List<ReceivedMessage> messages) {
+        if (messages.isEmpty()) {
+            return;
+        }
         List<List<Integer>> lanes = lanes(messages);
         KeepAlive[] leases = new KeepAlive[messages.size()];
+        AckBatch acks = new AckBatch();
         try {
+            int longest = 1;
             for (List<Integer> lane : lanes) {
-                for (int position = 0; position < lane.size(); position++) {
-                    int index = lane.get(position);
-                    // a message waits for the ones before it in its lane (ADR-0009, ADR-0016)
-                    leases[index] = keepAlive(messages.get(index), leaseBudget.multipliedBy(position + 1));
-                }
+                longest = Math.max(longest, lane.size());
+            }
+            Duration budget = leaseBudget.multipliedBy(longest);
+            for (int index = 0; index < messages.size(); index++) {
+                leases[index] = keepAlive(messages.get(index), budget);
             }
             messages.forEach(observer::received);
             if (lanes.size() == 1) {
-                runLane(messages, lanes.getFirst(), leases);
-                return;
+                runLane(messages, lanes.getFirst(), acks);
+            } else {
+                List<Future<?>> running = new ArrayList<>(lanes.size());
+                for (List<Integer> lane : lanes) {
+                    running.add(lanePool.submit(() -> runLane(messages, lane, acks)));
+                }
+                for (Future<?> lane : running) {
+                    await(lane);
+                }
             }
-            List<Future<?>> running = new ArrayList<>(lanes.size());
-            for (List<Integer> lane : lanes) {
-                running.add(lanePool.submit(() -> runLane(messages, lane, leases)));
-            }
-            for (Future<?> lane : running) {
-                await(lane);
-            }
+            acks.flush(receiver, observer, settings, strategy);
         } finally {
             for (KeepAlive lease : leases) {
                 if (lease != null) {
@@ -139,18 +150,14 @@ final class Worker implements Runnable {
         }
     }
 
-    private void runLane(List<ReceivedMessage> messages, List<Integer> lane, KeepAlive[] leases) {
+    private void runLane(List<ReceivedMessage> messages, List<Integer> lane, AckBatch acks) {
         for (int index : lane) {
             ReceivedMessage message = messages.get(index);
-            try {
-                if (stop.stopping()) {
-                    report(message, null, Outcome.RELEASE,
-                            applier.release(receiver, message, Effect.RELEASED), System.nanoTime());
-                } else {
-                    handle(message);
-                }
-            } finally {
-                leases[index].close();
+            if (stop.stopping()) {
+                report(message, null, Outcome.RELEASE,
+                        applier.release(receiver, message, Effect.RELEASED), System.nanoTime());
+            } else {
+                handle(message, acks);
             }
         }
     }
@@ -222,7 +229,7 @@ final class Worker implements Runnable {
         }
     }
 
-    private void handle(ReceivedMessage message) {
+    private void handle(ReceivedMessage message, AckBatch acks) {
         long start = System.nanoTime();
         InboxMessage inbox = null;
         Outcome outcome;
@@ -254,7 +261,7 @@ final class Worker implements Runnable {
                     }
                     continue;
                 }
-                applied = applier.apply(receiver, message, outcome);
+                applied = applier.apply(receiver, message, outcome, acks);
                 break;
             }
         } catch (OutOfMemoryError e) {
@@ -266,6 +273,10 @@ final class Worker implements Runnable {
             observer.unexpectedFailure(ConsumerObserver.Stage.DELIVERY, t);
             outcome = Outcome.RELEASE;
             applied = applier.release(receiver, message, Effect.RELEASED);
+        }
+        if (applied.deferredAck()) {
+            acks.add(message, inbox, outcome, applied, start);
+            return;
         }
         report(message, inbox, outcome, applied, start);
     }

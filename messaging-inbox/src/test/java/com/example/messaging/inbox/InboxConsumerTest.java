@@ -1,5 +1,6 @@
 package com.example.messaging.inbox;
 
+import com.example.messaging.AckResult;
 import com.example.messaging.Capabilities;
 import com.example.messaging.KeepAlive;
 import com.example.messaging.MessageReceiver;
@@ -64,6 +65,28 @@ class InboxConsumerTest {
         assertEquals("m-1", handled.getFirst().message().id());
         assertEquals(DelayedStrategy.BROKER_DELAY, consumer.strategy());
         await(() -> consumer.lastReceive().isAfter(started));
+    }
+
+    @Test
+    void onePollConfirmsEveryMessageInASingleAckAll() {
+        var sizes = new CopyOnWriteArrayList<Integer>();
+        Supplier<MessageReceiver> batched = () -> new Delegating(messaging.receiver(MAIN)) {
+            @Override
+            public AckResult ackAll(List<ReceivedMessage> messages) {
+                sizes.add(messages.size());
+                return super.ackAll(messages);
+            }
+        };
+        send("{\"messageId\":\"m-1\",\"eventType\":\"E\",\"payload\":\"a\"}");
+        send("{\"messageId\":\"m-2\",\"eventType\":\"E\",\"payload\":\"b\"}");
+        send("{\"messageId\":\"m-3\",\"eventType\":\"E\",\"payload\":\"c\"}");
+        start(new ConsumerSettings("billing", MAIN, 1, 10, Duration.ofMillis(100), Duration.ofSeconds(5),
+                        Duration.ofSeconds(5), Ordering.RELAXED, DelayedStrategy.AUTO, true),
+                policy(2, 0), ok(),
+                new Destinations(batched, messaging.queueSender(FAILED), messaging.queueSender(DLQ), List.of()));
+
+        await(() -> messaging.size(MAIN) == 0 && handled.size() == 3);
+        assertEquals(List.of(3), sizes);
     }
 
     @Test
