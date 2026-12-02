@@ -72,6 +72,11 @@ class InboxConsumerTest {
         var sizes = new CopyOnWriteArrayList<Integer>();
         Supplier<MessageReceiver> batched = () -> new Delegating(messaging.receiver(MAIN)) {
             @Override
+            public boolean batchesAck() {
+                return true;
+            }
+
+            @Override
             public AckResult ackAll(List<ReceivedMessage> messages) {
                 sizes.add(messages.size());
                 return super.ackAll(messages);
@@ -87,6 +92,53 @@ class InboxConsumerTest {
 
         await(() -> messaging.size(MAIN) == 0 && handled.size() == 3);
         assertEquals(List.of(3), sizes);
+    }
+
+    @Test
+    void aReceiverWithoutBatchedAcksIsAckedMessageByMessage() {
+        var sizes = new CopyOnWriteArrayList<Integer>();
+        Supplier<MessageReceiver> plain = () -> new Delegating(messaging.receiver(MAIN)) {
+            @Override
+            public AckResult ackAll(List<ReceivedMessage> messages) {
+                sizes.add(messages.size());
+                return super.ackAll(messages);
+            }
+        };
+        send("{\"messageId\":\"m-1\",\"eventType\":\"E\",\"payload\":\"a\"}");
+        send("{\"messageId\":\"m-2\",\"eventType\":\"E\",\"payload\":\"b\"}");
+        start(new ConsumerSettings("billing", MAIN, 1, 10, Duration.ofMillis(100), Duration.ofSeconds(5),
+                        Duration.ofSeconds(5), Ordering.RELAXED, DelayedStrategy.AUTO, true),
+                policy(2, 0), ok(),
+                new Destinations(plain, messaging.queueSender(FAILED), messaging.queueSender(DLQ), List.of()));
+
+        await(() -> messaging.size(MAIN) == 0 && handled.size() == 2);
+        assertEquals(List.of(), sizes);
+    }
+
+    @Test
+    void anErrorFromTheAckFlushDoesNotKillTheWorker() {
+        var failures = new AtomicInteger(1);
+        Supplier<MessageReceiver> broken = () -> new Delegating(messaging.receiver(MAIN)) {
+            @Override
+            public boolean batchesAck() {
+                return true;
+            }
+
+            @Override
+            public AckResult ackAll(List<ReceivedMessage> messages) {
+                if (failures.getAndDecrement() > 0) {
+                    throw new NoClassDefFoundError("sdk class");
+                }
+                return super.ackAll(messages);
+            }
+        };
+        start(settings(DelayedStrategy.AUTO, 1), policy(2, 0), ok(),
+                new Destinations(broken, messaging.queueSender(FAILED), messaging.queueSender(DLQ), List.of()));
+        send("{\"messageId\":\"m-1\",\"eventType\":\"E\",\"payload\":\"a\"}");
+        await(() -> failures.get() <= 0);
+        send("{\"messageId\":\"m-2\",\"eventType\":\"E\",\"payload\":\"b\"}");
+
+        await(() -> handled.stream().anyMatch(m -> m.message().id().equals("m-2")));
     }
 
     @Test

@@ -8,6 +8,7 @@ import com.example.messaging.MessageReceiver;
 import com.example.messaging.MessageSender;
 import com.example.messaging.OutgoingMessage;
 import com.example.messaging.ReceivedMessage;
+import com.example.messaging.spi.ExpiryTimer;
 import com.example.messaging.spi.LeaseKeeper;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
@@ -22,10 +23,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -72,8 +69,7 @@ public final class RabbitMessageReceiver implements MessageReceiver {
     private final Map<Long, Instant> pending = new ConcurrentHashMap<>();
     /** Muda a cada channel fechado: tags de antes não valem mais. */
     private final AtomicLong epoch = new AtomicLong();
-    private final ScheduledExecutorService expirer = Executors.newSingleThreadScheduledExecutor(
-            Thread.ofVirtual().name("messaging-rabbitmq-lease-", 0).factory());
+    private final ExpiryTimer expirer = new ExpiryTimer("messaging-rabbitmq-lease-");
     private Channel channel;
     private long channelEpoch = -1;
     private volatile boolean closed;
@@ -269,7 +265,7 @@ public final class RabbitMessageReceiver implements MessageReceiver {
     public void close() {
         closed = true;
         keeper.close();
-        expirer.shutdownNow();
+        expirer.close();
         lock.lock();
         try {
             abortQuietly(channel);
@@ -314,29 +310,14 @@ public final class RabbitMessageReceiver implements MessageReceiver {
     }
 
     private void scheduleExpiry(long tagEpoch, long tag, Instant at) {
-        long delay = Math.max(0, Duration.between(Instant.now(), at).toNanos());
-        try {
-            expirer.schedule(() -> Thread.startVirtualThread(() -> expire(tagEpoch, tag, at)), delay,
-                    TimeUnit.NANOSECONDS);
-        } catch (RejectedExecutionException e) {
-            // receiver fechado: o close devolve as mensagens
-        }
+        expirer.schedule(at, () -> expire(tagEpoch, tag, at));
     }
 
-    /**
-     * Devolve a mensagem quando vence o prazo {@code at}; um prazo estendido tem o próprio timer.
-     * O agendador conta pelo relógio monotônico e pode acordar antes de {@code at} pelo
-     * {@link Instant#now()}: aí reagenda, senão a mensagem ficaria presa até o channel fechar.
-     */
+    /** Devolve a mensagem quando vence o prazo {@code at}; um prazo estendido tem o próprio timer. */
     private void expire(long tagEpoch, long tag, Instant at) {
         lock.lock();
         try {
-            if (tagEpoch != epoch.get() || !at.equals(pending.get(tag))) {
-                return;
-            }
-            if (Instant.now().isBefore(at)) {
-                scheduleExpiry(tagEpoch, tag, at);
-            } else {
+            if (tagEpoch == epoch.get() && at.equals(pending.get(tag))) {
                 requeue(tag);
             }
         } finally {

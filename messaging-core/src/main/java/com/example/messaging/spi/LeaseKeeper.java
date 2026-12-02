@@ -1,6 +1,7 @@
 package com.example.messaging.spi;
 
 import com.example.messaging.KeepAlive;
+import com.example.messaging.MessagingException;
 import com.example.messaging.ReceivedMessage;
 
 import java.time.Duration;
@@ -31,6 +32,8 @@ public final class LeaseKeeper implements AutoCloseable {
     public interface Extender {
         void extend(ReceivedMessage message, Duration lease);
     }
+
+    private static final Duration MAX_RETRY_WAIT = Duration.ofSeconds(5);
 
     private final Extender extender;
     private final InstantSource clock;
@@ -118,6 +121,8 @@ public final class LeaseKeeper implements AutoCloseable {
         private volatile boolean lost;
         private boolean done;
         private ScheduledFuture<?> next;
+        /** Quando o lease atual vence, pelo que se sabe; guardado com o lock da task. */
+        private Instant expiresAt;
 
         Task(ReceivedMessage message, Duration lease, Instant deadline) {
             this.message = message;
@@ -129,14 +134,20 @@ public final class LeaseKeeper implements AutoCloseable {
             if (done) {
                 return;
             }
+            this.expiresAt = expiresAt;
             Instant renewAt = expiresAt.minus(lease.dividedBy(3));
             if (!renewAt.isBefore(deadline)) {
                 finish();
                 return;
             }
-            long delay = Math.max(0, Duration.between(clock.instant(), renewAt).toMillis());
+            scheduleRenewal(Math.max(0, Duration.between(clock.instant(), renewAt).toMillis()));
+        }
+
+        /** Chamado com o lock da task. */
+        private void scheduleRenewal(long delayMillis) {
             try {
-                next = scheduler().schedule(() -> Thread.startVirtualThread(this::renew), delay, TimeUnit.MILLISECONDS);
+                next = scheduler().schedule(() -> Thread.startVirtualThread(this::renew), delayMillis,
+                        TimeUnit.MILLISECONDS);
             } catch (IllegalStateException | RejectedExecutionException e) {
                 // keeper fechado durante uma renovação
                 finish();
@@ -152,11 +163,27 @@ public final class LeaseKeeper implements AutoCloseable {
             try {
                 extender.extend(message, lease);
             } catch (RuntimeException e) {
+                if (e instanceof MessagingException failure && failure.retryable() && retryBeforeExpiry()) {
+                    return;
+                }
                 lost = true;
                 close();
                 return;
             }
             schedule(clock.instant().plus(lease));
+        }
+
+        /** Uma falha passageira (throttle, rede) não perde o lease: tenta de novo enquanto ele ainda vale. */
+        private synchronized boolean retryBeforeExpiry() {
+            if (done) {
+                return true;
+            }
+            Duration wait = lease.dividedBy(10).compareTo(MAX_RETRY_WAIT) > 0 ? MAX_RETRY_WAIT : lease.dividedBy(10);
+            if (!clock.instant().plus(wait).isBefore(expiresAt)) {
+                return false;
+            }
+            scheduleRenewal(wait.toMillis());
+            return true;
         }
 
         @Override

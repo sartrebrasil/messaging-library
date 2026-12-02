@@ -91,7 +91,16 @@ final class Worker implements Runnable {
                 }
                 receiveFailures = 0;
                 lastReceive.set(clock.instant());
-                handleAll(messages);
+                try {
+                    handleAll(messages);
+                } catch (OutOfMemoryError e) {
+                    throw e;
+                } catch (Throwable t) {
+                    // an Error from the ack flush must not kill the worker; unacked messages return with their lease
+                    LOG.log(System.Logger.Level.ERROR, "Consumer " + settings.consumer()
+                            + ": unexpected failure on a poll; its unacked messages come back when the lease expires", t);
+                    observer.unexpectedFailure(ConsumerObserver.Stage.DELIVERY, t);
+                }
             }
         } catch (InterruptedException e) {
             // stop signal during a receive backoff
@@ -106,11 +115,12 @@ final class Worker implements Runnable {
     /**
      * The messages of one {@code receive}, split in key lanes (ADR-0016): lanes run in parallel, a lane in order,
      * and the next {@code receive} waits for all of them. With one lane, everything runs on this thread.
-     */
-    /**
-     * Acks of the poll wait until every lane has finished, then go out together ({@code ackAll}). The leases stay
-     * open until that flush: closing one in the lane would drop it while a later message of the same poll still runs.
-     * Each lease covers the longest lane, because a short lane waits for the others before the flush.
+     *
+     * <p>When the receiver batches acks ({@link MessageReceiver#batchesAck}), the acks of the poll wait until every
+     * lane has finished, then go out together ({@code ackAll}); otherwise each ack goes out at once, so a crash
+     * redelivers one message, not the poll. With the batch, the leases stay open until the flush: closing one in the
+     * lane would drop it while a later message of the same poll still runs. Each lease covers the longest lane,
+     * because a short lane waits for the others before the flush.</p>
      */
     private void handleAll(List<ReceivedMessage> messages) {
         if (messages.isEmpty()) {
@@ -118,7 +128,7 @@ final class Worker implements Runnable {
         }
         List<List<Integer>> lanes = lanes(messages);
         KeepAlive[] leases = new KeepAlive[messages.size()];
-        AckBatch acks = new AckBatch();
+        AckBatch acks = receiver.batchesAck() ? new AckBatch() : null;
         try {
             int longest = 1;
             for (List<Integer> lane : lanes) {
@@ -140,7 +150,9 @@ final class Worker implements Runnable {
                     await(lane);
                 }
             }
-            acks.flush(receiver, observer, settings, strategy);
+            if (acks != null) {
+                acks.flush(receiver, observer, settings, strategy);
+            }
         } finally {
             for (KeepAlive lease : leases) {
                 if (lease != null) {

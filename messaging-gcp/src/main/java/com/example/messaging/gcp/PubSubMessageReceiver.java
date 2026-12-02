@@ -160,6 +160,11 @@ public final class PubSubMessageReceiver implements MessageReceiver {
         }
     }
 
+    @Override
+    public boolean batchesAck() {
+        return true;
+    }
+
     /** Um {@code Acknowledge} por até 1000 ack ids; com exactly-once, falhas vêm por ack id. */
     @Override
     public AckResult ackAll(List<ReceivedMessage> messages) {

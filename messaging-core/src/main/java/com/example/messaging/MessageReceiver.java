@@ -35,6 +35,15 @@ public interface MessageReceiver extends AutoCloseable {
     void ack(ReceivedMessage message);
 
     /**
+     * {@code true} quando {@link #ackAll} confirma o lote com menos chamadas que um {@link #ack} por mensagem. Quem
+     * consome só adia os acks até o fim do poll se isto for {@code true}: adiar sem ganho só alarga a janela de
+     * reentrega depois de uma queda.
+     */
+    default boolean batchesAck() {
+        return false;
+    }
+
+    /**
      * Confirma várias mensagens. Não é atômico. O padrão chama {@link #ack} uma a uma; os
      * adapters agrupam em lotes do tamanho do provedor.
      */

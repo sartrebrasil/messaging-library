@@ -58,12 +58,14 @@ class JmsMessageReceiverTest {
     }
 
     @Test
-    void aFailureAfterSomeMessagesStillDeliversTheOnesAlreadyTaken() {
+    void receiveTakesOneMessageEvenWhenAskedForMore() {
         var receives = new AtomicInteger();
         try (var receiver = new JmsMessageReceiver(connection(receives), JmsDialect.ACTIVEMQ_CLASSIC, "q")) {
             List<ReceivedMessage> first = receiver.receive(5, Duration.ofSeconds(1));
 
+            // um pull extra em outra session deixa mensagem presa nela (ActiveMQ Classic, prefetch 0)
             assertEquals(1, first.size());
+            assertEquals(1, receives.get());
             assertThrows(RuntimeException.class, () -> receiver.receive(5, Duration.ofSeconds(1)));
         }
     }

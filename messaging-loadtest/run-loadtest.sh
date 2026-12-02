@@ -8,8 +8,7 @@
 #   ./run-loadtest.sh sweep [rabbit,sqs,jms-classic]   # varredura de concurrency x maxMessagesPerPoll x keyLanes
 #
 # sweep: gera profiles temporários (handler lognormal p50=5ms/p99=50ms, sem falhas, preload=true para medir só o
-# consumo) e roda cada combinação por broker; o fim do resumo aponta a melhor combinação de cada um. O JMS Classic
-# não roda maxMessagesPerPoll=10 (achado conhecido, ~13 msg/s: veja o profile jms-classic-multipoll). A latência
+# consumo) e roda cada combinação por broker; o fim do resumo aponta a melhor combinação de cada um. A latência
 # ponta a ponta do sweep inclui a espera do preload: compare só o consume.
 #
 # O log completo fica em messaging-loadtest/target/loadtest-last.log e o relatório (report.json, summary.csv)
@@ -32,7 +31,6 @@ if [ "$MODE" = sweep ]; then
         [ "$b" = jms-classic ] && msgs=1000
         for cfg in "1 1 1" "4 1 1" "16 1 1" "1 10 1" "4 10 1" "16 10 1" "4 10 4"; do
             c=${cfg%% *}; rest=${cfg#* }; m=${rest%% *}; l=${rest#* }
-            [ "$b" = jms-classic ] && [ "$m" -gt 1 ] && continue
             cat > "$PROFILES_DIR/sweep-$b-c$c-m$m-l$l.properties" <<EOF
 broker=$b
 messages=$msgs

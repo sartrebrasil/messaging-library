@@ -8,6 +8,7 @@ import com.example.messaging.MessageReceiver;
 import com.example.messaging.MessageSender;
 import com.example.messaging.OutgoingMessage;
 import com.example.messaging.ReceivedMessage;
+import com.example.messaging.spi.ExpiryTimer;
 import com.example.messaging.spi.LeaseKeeper;
 import jakarta.jms.BytesMessage;
 import jakarta.jms.Connection;
@@ -23,10 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -57,6 +55,11 @@ import java.util.concurrent.locks.ReentrantLock;
  *   <li>Java 21: os clientes do Classic e do Artemis esperam mensagens com {@code Object.wait} dentro de
  *       {@code synchronized}, o que prende a carrier thread de uma virtual thread durante o
  *       {@code maxWait}. No Java 24+ (JEP 491) não prende.</li>
+ *   <li>{@code receive} devolve no máximo uma mensagem, mesmo com {@code maxMessages} maior
+ *       ({@link Capabilities#maxBatchSize()} é 1). Com prefetch 0, pegar mais uma por session extra não poupa
+ *       nenhuma ida ao broker, e uma mensagem despachada a uma session que já desistiu de esperar fica presa
+ *       nela até a próxima rodada do pool: no ActiveMQ Classic o consumo caía de ~900 para ~13-70 msg/s.
+ *       O paralelismo vem de mais workers.</li>
  * </ul>
  */
 public final class JmsMessageReceiver implements MessageReceiver {
@@ -84,8 +87,7 @@ public final class JmsMessageReceiver implements MessageReceiver {
     private final BlockingQueue<Slot> idle = new LinkedBlockingQueue<>();
     private final List<Slot> slots = new CopyOnWriteArrayList<>();
     private final AtomicInteger created = new AtomicInteger();
-    private final ScheduledExecutorService expirer = Executors.newSingleThreadScheduledExecutor(
-            Thread.ofVirtual().name("messaging-jms-lease-", 0).factory());
+    private final ExpiryTimer expirer = new ExpiryTimer("messaging-jms-lease-");
     private volatile boolean closed;
 
     public JmsMessageReceiver(Connection connection, JmsDialect dialect, String queue) {
@@ -155,30 +157,11 @@ public final class JmsMessageReceiver implements MessageReceiver {
         if (slot == null) {
             return List.of();
         }
-        ReceivedMessage first = take(slot, deadline);
-        if (first == null) {
-            return List.of();
-        }
-        List<ReceivedMessage> result = new ArrayList<>();
-        result.add(first);
-        while (result.size() < Math.min(maxMessages, maxInFlight)) {
-            ReceivedMessage message;
-            try {
-                Slot next = acquire(0);
-                message = next == null ? null : take(next, 0);
-            } catch (RuntimeException e) {
-                // as já retiradas seguem para o handler; o erro volta no próximo receive, se persistir
-                break;
-            }
-            if (message == null) {
-                break;
-            }
-            result.add(message);
-        }
-        return result;
+        ReceivedMessage message = take(slot, deadline);
+        return message == null ? List.of() : List.of(message);
     }
 
-    /** Session livre ou nova; com o pool cheio, espera uma liberar até {@code deadline} (0 = não espera). */
+    /** Session livre ou nova; com o pool cheio, espera uma liberar até {@code deadline}. */
     private Slot acquire(long deadline) {
         Slot slot = idle.poll();
         if (slot != null) {
@@ -191,7 +174,7 @@ public final class JmsMessageReceiver implements MessageReceiver {
         }
         created.decrementAndGet();
         long remaining = deadline - System.nanoTime();
-        if (deadline == 0 || remaining <= 0) {
+        if (remaining <= 0) {
             return null;
         }
         try {
@@ -220,7 +203,7 @@ public final class JmsMessageReceiver implements MessageReceiver {
                 }
                 slot.consumer = slot.session.createConsumer(slot.session.createQueue(dialect.consumerQueue(queue)));
             }
-            long millis = deadline == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            long millis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             // receive(0) bloquearia para sempre
             Message message = millis <= 0 ? slot.consumer.receiveNoWait() : slot.consumer.receive(millis);
             if (message == null) {
@@ -334,7 +317,7 @@ public final class JmsMessageReceiver implements MessageReceiver {
     public void close() {
         closed = true;
         keeper.close();
-        expirer.shutdownNow();
+        expirer.close();
         // close é o único método da session que o JMS permite chamar de outra thread
         for (Slot slot : slots) {
             closeQuietly(slot.session);
@@ -365,29 +348,14 @@ public final class JmsMessageReceiver implements MessageReceiver {
     }
 
     private void scheduleExpiry(Slot slot, long generation, Instant at) {
-        long delay = Math.max(0, Duration.between(Instant.now(), at).toNanos());
-        try {
-            expirer.schedule(() -> Thread.startVirtualThread(() -> expire(slot, generation, at)), delay,
-                    TimeUnit.NANOSECONDS);
-        } catch (RejectedExecutionException e) {
-            // receiver fechado: o close devolve as mensagens
-        }
+        expirer.schedule(at, () -> expire(slot, generation, at));
     }
 
-    /**
-     * Devolve a mensagem ao broker quando vence o prazo {@code at}; um prazo estendido tem o próprio
-     * timer. O agendador conta pelo relógio monotônico e pode acordar antes de {@code at} pelo
-     * {@link Instant#now()}: aí reagenda, senão a mensagem ficaria presa até a session fechar.
-     */
+    /** Devolve a mensagem ao broker quando vence o prazo {@code at}; um prazo estendido tem o próprio timer. */
     private void expire(Slot slot, long generation, Instant at) {
         slot.lock.lock();
         try {
-            if (slot.generation != generation || slot.pending == null || !at.equals(slot.expiresAt)) {
-                return;
-            }
-            if (Instant.now().isBefore(at)) {
-                scheduleExpiry(slot, generation, at);
-            } else {
+            if (slot.generation == generation && slot.pending != null && at.equals(slot.expiresAt)) {
                 recycle(slot);
             }
         } finally {

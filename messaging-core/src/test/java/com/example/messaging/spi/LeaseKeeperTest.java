@@ -3,6 +3,7 @@ package com.example.messaging.spi;
 import com.example.messaging.KeepAlive;
 import com.example.messaging.LeaseExpiredException;
 import com.example.messaging.ReceivedMessage;
+import com.example.messaging.ThrottledException;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -67,6 +68,39 @@ class LeaseKeeperTest {
             assertTrue(keepAlive.lost());
             assertEquals(1, renewals.get());
             assertDoesNotThrow(keepAlive::close);
+        }
+    }
+
+    @Test
+    void transientFailureIsRetriedBeforeTheLeaseExpires() throws InterruptedException {
+        AtomicInteger calls = new AtomicInteger();
+        try (LeaseKeeper keeper = new LeaseKeeper((message, lease) -> {
+            if (calls.incrementAndGet() == 1) {
+                throw new ThrottledException("memory", "throttled", null);
+            }
+        })) {
+            KeepAlive keepAlive = keeper.keep(received(), Duration.ofMinutes(1));
+            Thread.sleep(LEASE.multipliedBy(3).toMillis());
+
+            assertFalse(keepAlive.lost());
+            assertTrue(calls.get() >= 3, "chamadas: " + calls.get());
+        }
+    }
+
+    @Test
+    void transientFailureThatNeverEndsMarksLeaseLostBeforeItExpires() throws InterruptedException {
+        AtomicInteger calls = new AtomicInteger();
+        try (LeaseKeeper keeper = new LeaseKeeper((message, lease) -> {
+            calls.incrementAndGet();
+            throw new ThrottledException("memory", "throttled", null);
+        })) {
+            KeepAlive keepAlive = keeper.keep(received(), Duration.ofMinutes(1));
+            Thread.sleep(LEASE.multipliedBy(3).toMillis());
+
+            assertTrue(keepAlive.lost());
+            int atLoss = calls.get();
+            Thread.sleep(LEASE.toMillis());
+            assertEquals(atLoss, calls.get());
         }
     }
 

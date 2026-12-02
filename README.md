@@ -32,6 +32,8 @@ Cada adapter traz só o SDK do seu provedor.
 
 ## Build e instalação local
 
+O `messaging-inbox` usa o `idempotency-core` (`com.example.idempotency`, `0.1.0-SNAPSHOT`), que vem de outro projeto: rode `mvn install` nele antes.
+
 ```bash
 mvn install
 ```

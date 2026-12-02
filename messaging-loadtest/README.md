@@ -58,7 +58,7 @@ Um profile é um `.properties` em `src/test/resources/profiles/`; o nome do arqu
 
 ## Achados já medidos
 
-- **ActiveMQ Classic, receive em lote:** com `consumer.maxMessagesPerPoll=10` o consumo cai para ~13 msg/s; com `1` sobe para ~1.700 msg/s (4 workers, handler instantâneo, mesma máquina). O limite está no receive do adapter `messaging-jms`, não no handler: a utilização dos workers fica em ~0. Os profiles `jms-classic-*` usam `1`; `jms-classic-multipoll` guarda o caso lento para comparar depois de uma correção.
+- **ActiveMQ Classic, receive em lote:** o receive do `messaging-jms` devolve no máximo uma mensagem por chamada (um pull extra em outra session deixava mensagens presas nela e derrubava o consumo de ~900 para ~13-70 msg/s com `consumer.maxMessagesPerPoll=10`). O profile `jms-classic-multipoll` fica como guarda: precisa render como `jms-classic-perfeito`.
 - **RabbitMQ com `retry-queues`:** o `AUTO` escolhe `retry-queues` e a lib não confere se a fila de retry devolve ao `main`. A fixture a declara com TTL de 1 s e dead-letter de volta ao `main`; quem usar esse modo precisa configurar o mesmo, senão a mensagem fica parada na banda.
 - **Retry atrasado:** o handler tem 1 retry imediato; para exercitar o nível atrasado, `transientFailAttempts` precisa ser 2 ou mais (os profiles `-real` usam 2).
 

@@ -35,7 +35,7 @@ import java.util.OptionalInt;
  * <ul>
  *   <li>{@code maxWait} vira {@code WaitTimeSeconds}, arredondado para cima e limitado a 20 s. O
  *       read timeout do cliente HTTP precisa ser maior que isso.</li>
- *   <li>O lease é o visibility timeout da fila, lido uma vez com {@code GetQueueAttributes}.</li>
+ *   <li>O lease é o visibility timeout da fila, lido com {@code GetQueueAttributes} e relido a cada 5 minutos.</li>
  *   <li>{@code nack} e {@code extendLease} usam {@code ChangeMessageVisibility}: no máximo 12 h
  *       contadas do primeiro receive da mensagem.</li>
  *   <li>{@code ack} com receipt handle antigo pode responder sucesso sem apagar: a mensagem volta
@@ -50,13 +50,16 @@ public final class SqsMessageReceiver implements MessageReceiver {
 
     static final Duration MAX_VISIBILITY = Duration.ofHours(12);
     private static final int MAX_WAIT_SECONDS = 20;
+    private static final Duration VISIBILITY_TTL = Duration.ofMinutes(5);
 
     private final SqsClient sqs;
     private final String queueUrl;
     private final MessageSender deadLetterSender;
     private final boolean fifo;
     private final LeaseKeeper keeper = new LeaseKeeper(this::extendLease);
+    private final Duration visibilityTtl;
     private volatile Duration visibilityTimeout;
+    private volatile long visibilityReadAt;
     private volatile boolean closed;
 
     public SqsMessageReceiver(SqsClient sqs, String queueUrl) {
@@ -65,6 +68,11 @@ public final class SqsMessageReceiver implements MessageReceiver {
 
     /** @param deadLetterSender destino de {@link #deadLetter}; {@code null} sem DLQ */
     public SqsMessageReceiver(SqsClient sqs, String queueUrl, MessageSender deadLetterSender) {
+        this(sqs, queueUrl, deadLetterSender, VISIBILITY_TTL);
+    }
+
+    SqsMessageReceiver(SqsClient sqs, String queueUrl, MessageSender deadLetterSender, Duration visibilityTtl) {
+        this.visibilityTtl = visibilityTtl;
         this.sqs = sqs;
         this.queueUrl = queueUrl;
         this.deadLetterSender = deadLetterSender;
@@ -131,6 +139,11 @@ public final class SqsMessageReceiver implements MessageReceiver {
         } catch (SdkException e) {
             throw AwsErrors.map("DeleteMessage " + queueUrl, e);
         }
+    }
+
+    @Override
+    public boolean batchesAck() {
+        return true;
     }
 
     /** Lotes de 10 com {@code DeleteMessageBatch}. */
@@ -248,19 +261,25 @@ public final class SqsMessageReceiver implements MessageReceiver {
         keeper.close();
     }
 
+    /** Lido da fila e relido a cada {@code visibilityTtl} (5 min): a fila pode mudar o timeout enquanto o receiver vive. */
     private Duration visibilityTimeout() {
         Duration timeout = visibilityTimeout;
-        if (timeout == null) {
-            try {
-                String seconds = sqs.getQueueAttributes(b -> b.queueUrl(queueUrl)
-                                .attributeNames(QueueAttributeName.VISIBILITY_TIMEOUT))
-                        .attributes().get(QueueAttributeName.VISIBILITY_TIMEOUT);
-                timeout = Duration.ofSeconds(Long.parseLong(seconds));
-            } catch (SdkException e) {
-                throw AwsErrors.map("GetQueueAttributes " + queueUrl, e);
-            }
-            visibilityTimeout = timeout;
+        if (timeout != null && System.nanoTime() - visibilityReadAt < visibilityTtl.toNanos()) {
+            return timeout;
         }
+        try {
+            String seconds = sqs.getQueueAttributes(b -> b.queueUrl(queueUrl)
+                            .attributeNames(QueueAttributeName.VISIBILITY_TIMEOUT))
+                    .attributes().get(QueueAttributeName.VISIBILITY_TIMEOUT);
+            timeout = Duration.ofSeconds(Long.parseLong(seconds));
+        } catch (SdkException e) {
+            if (timeout != null) {
+                return timeout; // releitura falhou: o valor antigo ainda serve até a próxima tentativa
+            }
+            throw AwsErrors.map("GetQueueAttributes " + queueUrl, e);
+        }
+        visibilityTimeout = timeout;
+        visibilityReadAt = System.nanoTime();
         return timeout;
     }
 

@@ -54,6 +54,11 @@ final class MeteredMessageReceiver implements MessageReceiver {
     }
 
     @Override
+    public boolean batchesAck() {
+        return delegate.batchesAck();
+    }
+
+    @Override
     public AckResult ackAll(List<ReceivedMessage> messages) {
         AckResult result = timed("messaging.ack.duration", "ack", "true", messages.size(),
                 r -> TransportTags.batchOutcome(r.failures().size(), messages.size()), () -> delegate.ackAll(messages));
