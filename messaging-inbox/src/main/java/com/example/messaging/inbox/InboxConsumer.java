@@ -40,6 +40,8 @@ public final class InboxConsumer {
     private final MessageReceiver firstReceiver;
     private final List<Thread> threads = new ArrayList<>();
     private final List<MessageReceiver> receivers = new ArrayList<>();
+    /** One per band with a {@link RetryQueue.Relay}; same life cycle as the workers (ADR-0018). */
+    private final List<DelayRelay> relays = new ArrayList<>();
     private boolean started;
     private boolean stopped;
     /** Level 3 (ADR-0002); {@code null} without a dead-letter destination or with no passes. */
@@ -135,6 +137,9 @@ public final class InboxConsumer {
             threads.add(thread);
             thread.start();
         }
+        relays.addAll(DelayRelay.forQueues(settings.consumer(), destinations.retryQueues(), settings.pollWait(),
+                settings.maxMessagesPerPoll(), clock));
+        relays.forEach(DelayRelay::start);
         if (deadLetterPass != null) {
             long interval = settings.deadLetterInterval().toMillis();
             passScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
@@ -176,6 +181,7 @@ public final class InboxConsumer {
         stop.stop();
         long deadline = System.nanoTime() + settings.shutdownTimeout().toNanos();
         stopPass(deadline);
+        relays.forEach(relay -> relay.stop(Duration.ofNanos(Math.max(0, deadline - System.nanoTime()))));
         for (Thread thread : threads) {
             try {
                 thread.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
