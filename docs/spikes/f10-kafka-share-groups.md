@@ -20,4 +20,16 @@
 - Ack de lock vencido e `deliveryCount` batem com o spec: `LeaseExpiredException` a partir do `InvalidRecordStateException` do `commitSync`, `reportsLeaseExpiredOnAck = true`.
 - **`RENEW` atravessa o `poll`.** O `keepAlive` do `Worker` roda enquanto a thread do worker está dentro do `handleAll` (nenhum `receive` acontece até o `ackAll`). Um `RENEW` mid-processamento deixa o record não-confirmável até o próximo `poll`, e o `ackAll` do fim do lote falharia com `IllegalStateException`.
 - **`poll` exige todos os records do poll anterior confirmados.** Um receiver thread-safe precisaria, em `extendLease`, fazer sob o lock: `RENEW` de todos os pendentes + `commitSync` + `poll(0)` para re-expor os renovados, guardando em buffer interno os records novos que o `poll` trouxer (e filtrando os renovados do próximo `receive`). É viável, mas muda o desenho (buffer interno, estado por record, `receive` que não é só `poll`) e não é o "piggyback" do spec.
-- Registrado como gate da Task 1, Step 4 (condições 2 e 5): decisão do usuário antes da Task 4.
+- Registrado como gate da Task 1, Step 4 (condições 2 e 5). **Decisão do usuário (2026-12-02): receiver com buffer.** Implementado como `KafkaShareMessageReceiver`; validado contra o broker real nos contratos da Task 6.
+
+## Achados da implementação (Tasks 4 a 6)
+
+| Achado | Consequência |
+|---|---|
+| `acknowledge(topic, partition, offset, type)` não funciona para records em mãos do receiver (o ack volta como `IllegalStateException`); `acknowledge(record, type)` funciona | O receiver guarda o `ConsumerRecord` e confirma por ele |
+| `group.share.max.delivery.count.limit` do broker aceita no máximo **25**; o `share.delivery.count.limit` do grupo (config de grupo, via `Admin`) precisa ser menor ou igual | O "50" do spec não é possível: DLQ e `failed` usam 25, o máximo |
+| Com `auto.create.topics.enable=false`, o producer espera o `max.block.ms` e falha com `TimeoutException: Topic X not present in metadata` | `KafkaErrors` traduz essa mensagem para `DestinationNotFoundException` |
+| O share consumer assina tópico inexistente sem erro | `checkAccess` do receiver usa o `Admin` da aplicação (`withAdmin`); sem ele só confere que está aberto |
+| Entrada no grupo leva alguns segundos no primeiro `poll` | O contrato usa `settle` de 30 s |
+
+Contratos no Kafka real: core 30 testes (5 pulados: 4 de ordem e atraso por capability, mais `nackAboveMaximumDelayIsRejected`), inbox 15 (2 pulados: `brokerDelayThenDeadLetter` por capability e `nativeDeliveryLimitIsWhatTheBrokerDoes`, porque o adapter troca o arquivamento do broker por dead letter).

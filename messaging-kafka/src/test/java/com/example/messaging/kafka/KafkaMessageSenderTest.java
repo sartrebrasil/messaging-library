@@ -124,4 +124,13 @@ class KafkaMessageSenderTest {
         assertFalse(caps.publisherDeduplication());
         assertSame(Duration.ZERO, caps.maxRedeliveryDelay());
     }
+
+    @Test
+    void closedSenderRejectsUse() {
+        var sender = KafkaMessageSender.forTopic(producer(true), "pedidos", 1024);
+        sender.close();
+        assertThrows(IllegalStateException.class, () -> sender.send(OutgoingMessage.ofText("x")));
+        assertThrows(IllegalStateException.class, () -> sender.sendAll(List.of(OutgoingMessage.ofText("x"))));
+        assertThrows(IllegalStateException.class, sender::checkAccess);
+    }
 }

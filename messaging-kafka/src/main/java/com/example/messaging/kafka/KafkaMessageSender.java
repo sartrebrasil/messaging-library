@@ -41,6 +41,7 @@ public final class KafkaMessageSender implements MessageSender {
     private final String topic;
     private final long maxMessageBytes;
     private final Duration sendTimeout;
+    private volatile boolean closed;
 
     private KafkaMessageSender(Producer<byte[], byte[]> producer, String topic, long maxMessageBytes, Duration sendTimeout) {
         this.producer = producer;
@@ -64,11 +65,13 @@ public final class KafkaMessageSender implements MessageSender {
 
     @Override
     public SendResult send(OutgoingMessage message) {
+        ensureOpen();
         return await(dispatch(message));
     }
 
     @Override
     public BatchSendResult sendAll(List<OutgoingMessage> messages) {
+        ensureOpen();
         Map<Integer, SendResult> sent = new HashMap<>();
         Map<Integer, MessagingException> failures = new HashMap<>();
         Map<Integer, Future<RecordMetadata>> pending = new HashMap<>();
@@ -92,6 +95,7 @@ public final class KafkaMessageSender implements MessageSender {
     /** Busca os metadados do tópico: falha se ele não existir ou o acesso for negado. */
     @Override
     public void checkAccess() {
+        ensureOpen();
         try {
             producer.partitionsFor(topic);
         } catch (RuntimeException e) {
@@ -108,6 +112,13 @@ public final class KafkaMessageSender implements MessageSender {
     @Override
     public void close() {
         // o producer é da aplicação (ADR-0011)
+        closed = true;
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("KafkaMessageSender fechado: " + topic);
+        }
     }
 
     private Future<RecordMetadata> dispatch(OutgoingMessage message) {

@@ -7,6 +7,7 @@ import org.apache.kafka.clients.admin.FeatureUpdate;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.UpdateFeaturesOptions;
 import org.apache.kafka.clients.consumer.KafkaShareConsumer;
+import org.apache.kafka.clients.consumer.ShareConsumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
@@ -55,6 +56,8 @@ final class KafkaBroker {
                 .withEnv("KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR", "1")
                 .withEnv("KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR", "1")
                 .withEnv("KAFKA_GROUP_SHARE_MIN_RECORD_LOCK_DURATION_MS", "1000")
+                .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
+                .withEnv("KAFKA_GROUP_SHARE_MAX_DELIVERY_COUNT_LIMIT", "25")
                 .withEnv("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
                 .withEnv("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
                 .withEnv("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
@@ -101,18 +104,15 @@ final class KafkaBroker {
         p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
         p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+        // tópico inexistente (sem auto-create) falha em 5 s, não em 60
+        p.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, "5000");
         return new KafkaProducer<>(p);
     }
 
     /** Consumer de share group em modo explícito. */
     static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group) {
-        Properties p = new Properties();
-        p.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
-        p.put(ConsumerConfig.GROUP_ID_CONFIG, group);
-        p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
-        p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
-        p.put("share.acknowledgement.mode", "explicit");
-        return new KafkaShareConsumer<>(p);
+        return new KafkaShareConsumer<>(KafkaShareMessageReceiver.consumerConfig(
+                Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap, ConsumerConfig.GROUP_ID_CONFIG, group)));
     }
 
     /** Config de grupo (ex.: {@code share.record.lock.duration.ms}), via Admin. */
@@ -124,6 +124,12 @@ final class KafkaBroker {
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** Grupo de teste com {@code delivery.count.limit} próprio. */
+    static void prepareGroup(String group, int lockMs, int deliveryCountLimit) {
+        prepareGroup(group, lockMs);
+        setGroupConfig(group, "share.delivery.count.limit", String.valueOf(deliveryCountLimit));
     }
 
     /** Grupo de teste: lock curto e leitura desde o início do tópico. */

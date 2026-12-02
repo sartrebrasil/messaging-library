@@ -253,7 +253,7 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
             }
             Instant expires = entry.handed ? entry.leaseExpiresAt : entry.lockedAt.plus(lockDuration);
             boolean expired = !now.isBefore(expires);
-            if (!call(() -> consumer.acknowledge(entry.topic, entry.partition, entry.offset,
+            if (!call(() -> consumer.acknowledge(entry.record,
                     expired ? AcknowledgeType.RELEASE : AcknowledgeType.RENEW))) {
                 // o cliente já não reconhece o record: não é mais nosso
                 entries.remove(entry.id);
@@ -394,7 +394,7 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
                 // o resurface pode ter perdido o record (lock vencido durante a espera)
                 if (entries.get(entry.id) != entry || entry.renewedPending) {
                     failures.put(entry.id, expired(operation, entry.id));
-                } else if (call(() -> consumer.acknowledge(entry.topic, entry.partition, entry.offset, type))) {
+                } else if (call(() -> consumer.acknowledge(entry.record, type))) {
                     sent.add(entry);
                 } else {
                     failures.put(entry.id, expired(operation, entry.id));

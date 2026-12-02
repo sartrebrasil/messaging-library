@@ -70,4 +70,11 @@ class KafkaErrorsTest {
         assertTrue(timeout.retryable());
         assertFalse(KafkaErrors.translate("pedidos", new IllegalStateException("x")).retryable());
     }
+
+    @Test
+    void translatesTopicNotInMetadataTimeoutToDestinationNotFound() {
+        // com auto-create desligado o producer só descobre que o tópico não existe quando o max.block.ms vence
+        assertInstanceOf(DestinationNotFoundException.class, KafkaErrors.translate("nao-existe",
+                new TimeoutException("Topic nao-existe not present in metadata after 5000 ms.")));
+    }
 }
