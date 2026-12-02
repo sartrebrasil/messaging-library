@@ -45,7 +45,9 @@ class KafkaContractTest extends MessagingContract {
     @BeforeAll
     static void setUp() throws Exception {
         KafkaBroker.start();
-        KafkaBroker.topic(TOPIC, 3);
+        // 1 partição: o assignor dos share groups reparte partições entre os membros, e um receiver parado com um record
+        // pendente ficaria dono da partição dele (visto em unackedMessageIsRedeliveredAfterLease com 3 partições)
+        KafkaBroker.topic(TOPIC, 1);
         KafkaBroker.topic(DLQ_TOPIC, 1);
         KafkaBroker.prepareGroup(GROUP, (int) LOCK.toMillis(), 25);
         KafkaBroker.prepareGroup(DLQ_GROUP, (int) LOCK.toMillis(), 25);
