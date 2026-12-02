@@ -11,6 +11,7 @@ import com.example.messaging.spring.MessagingProperties.Endpoint;
 import com.example.messaging.spring.MessagingProperties.GcpProvider;
 import com.example.messaging.spring.MessagingProperties.JmsProvider;
 import com.example.messaging.spring.MessagingProperties.Provider;
+import com.example.messaging.spring.MessagingProperties.KafkaProvider;
 import com.example.messaging.spring.MessagingProperties.RabbitProvider;
 import com.example.messaging.spring.MessagingProperties.Requirement;
 import com.example.messaging.spring.MessagingProperties.Type;
@@ -18,6 +19,7 @@ import com.example.messaging.spring.aws.AwsProviderConnection;
 import com.example.messaging.spring.azure.AzureProviderConnection;
 import com.example.messaging.spring.gcp.GcpProviderConnection;
 import com.example.messaging.spring.jms.JmsProviderConnection;
+import com.example.messaging.spring.kafka.KafkaProviderConnection;
 import com.example.messaging.spring.rabbitmq.RabbitProviderConnection;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
@@ -60,10 +62,12 @@ public final class MessagingDestinations implements AutoCloseable {
             Type.GCP, "com.example.messaging.gcp.PubSubMessageSender",
             Type.ACTIVEMQ_CLASSIC, "com.example.messaging.jms.JmsMessageSender",
             Type.ARTEMIS, "com.example.messaging.jms.JmsMessageSender",
-            Type.RABBITMQ, "com.example.messaging.rabbitmq.RabbitMessageSender");
+            Type.RABBITMQ, "com.example.messaging.rabbitmq.RabbitMessageSender",
+            Type.KAFKA, "com.example.messaging.kafka.KafkaMessageSender");
     private static final Map<Type, String> MODULES = Map.of(
             Type.AWS, "messaging-aws", Type.AZURE, "messaging-azure", Type.GCP, "messaging-gcp",
-            Type.ACTIVEMQ_CLASSIC, "messaging-jms", Type.ARTEMIS, "messaging-jms", Type.RABBITMQ, "messaging-rabbitmq");
+            Type.ACTIVEMQ_CLASSIC, "messaging-jms", Type.ARTEMIS, "messaging-jms", Type.RABBITMQ, "messaging-rabbitmq",
+            Type.KAFKA, "messaging-kafka");
     /** Cliente do broker que o messaging-jms usa em cada tipo: classe que prova a dependência e o artefato. */
     private static final Map<Type, String[]> BROKER_CLIENTS = Map.of(
             Type.ACTIVEMQ_CLASSIC, new String[]{"org.apache.activemq.ActiveMQConnectionFactory",
@@ -211,6 +215,12 @@ public final class MessagingDestinations implements AutoCloseable {
             delegate.ack(message);
         }
 
+        /** Without this the inbox would never see the batch ack of the adapter (the default is {@code false}). */
+        @Override
+        public boolean batchesAck() {
+            return delegate.batchesAck();
+        }
+
         @Override
         public com.example.messaging.AckResult ackAll(java.util.List<com.example.messaging.ReceivedMessage> messages) {
             return delegate.ackAll(messages);
@@ -330,7 +340,7 @@ public final class MessagingDestinations implements AutoCloseable {
         if (meters == null) {
             return receiver;
         }
-        return new MeteredMessageReceiver(receiver, providerType(r), name, meters);
+        return new MeteredMessageReceiver(receiver, providerType(r), name, meters, r.destination().deliveryCountLimit());
     }
 
     private void validateProviders(List<String> problems) {
@@ -360,6 +370,7 @@ public final class MessagingDestinations implements AutoCloseable {
             case GcpProvider p -> new GcpProviderConnection(name, p, beans);
             case JmsProvider p -> new JmsProviderConnection(name, p, beans);
             case RabbitProvider p -> new RabbitProviderConnection(name, beans);
+            case KafkaProvider p -> new KafkaProviderConnection(name, p, beans);
         }));
     }
 

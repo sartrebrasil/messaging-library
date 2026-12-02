@@ -1,6 +1,7 @@
 package com.example.messaging.spring;
 
 import org.springframework.boot.context.properties.bind.BindHandler;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.bind.handler.NoUnboundElementsBindHandler;
@@ -85,6 +86,7 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
             case GCP -> "os beans TransportChannelProvider e CredentialsProvider";
             case ACTIVEMQ_CLASSIC, ARTEMIS -> "o bean jakarta.jms.ConnectionFactory";
             case RABBITMQ -> "o bean com.rabbitmq.client.ConnectionFactory";
+            case KAFKA -> "o bean org.apache.kafka.clients.producer.Producer";
         };
     }
 
@@ -132,6 +134,7 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
                             case ACTIVEMQ_CLASSIC, ARTEMIS ->
                                     binder.bind(node, Bindable.of(JmsProvider.class), strict).get();
                             case RABBITMQ -> binder.bind(node, Bindable.of(RabbitProvider.class), strict).get();
+                            case KAFKA -> binder.bind(node, Bindable.of(KafkaProvider.class), strict).get();
                         });
                     } catch (RuntimeException e) {
                         // junto dos outros problemas: o usuário corrige tudo de uma vez
@@ -149,9 +152,9 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
         return providers;
     }
 
-    /** {@code activemq-classic}, {@code artemis} e {@code rabbitmq} no YAML. */
+    /** {@code activemq-classic}, {@code artemis}, {@code rabbitmq} e {@code kafka} no YAML. */
     public enum Type {
-        AWS, AZURE, GCP, ACTIVEMQ_CLASSIC, ARTEMIS, RABBITMQ;
+        AWS, AZURE, GCP, ACTIVEMQ_CLASSIC, ARTEMIS, RABBITMQ, KAFKA;
 
         /** The value of the {@code provider} tag of the meters and the {@code messaging.system} of the spans. */
         public String tag() {
@@ -164,7 +167,7 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
      * campo de outro tipo derruba o startup. {@code type} é o primeiro componente de cada record só para a chave
      * {@code type} do YAML ter onde ligar.
      */
-    public sealed interface Provider permits AwsProvider, AzureProvider, GcpProvider, JmsProvider, RabbitProvider {
+    public sealed interface Provider permits AwsProvider, AzureProvider, GcpProvider, JmsProvider, RabbitProvider, KafkaProvider {
 
         Type type();
     }
@@ -194,6 +197,23 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
 
     /** RabbitMQ: o {@code com.rabbitmq.client.ConnectionFactory} é um bean da aplicação (ADR-0011). */
     public record RabbitProvider(Type type) implements Provider {
+    }
+
+    /**
+     * Kafka por share groups (ADR-0012): o {@code Producer<byte[], byte[]>} é um bean da aplicação (ADR-0011), compartilhado
+     * pelos senders. Cada receiver tem o seu consumer (stateful): a aplicação declara uma
+     * {@code Function<String, ShareConsumer<byte[], byte[]>>} que recebe o share group, ou o starter cria o consumer a
+     * partir de {@code consumer}.
+     *
+     * @param consumer propriedades do cliente ({@code bootstrap.servers}, segurança...) para criar um
+     *                 {@code KafkaShareConsumer} por receiver quando não há a {@code Function}; o starter força
+     *                 {@code share.acknowledgement.mode=explicit} e põe o {@code group.id}
+     */
+    public record KafkaProvider(Type type, Map<String, String> consumer) implements Provider {
+
+        public KafkaProvider {
+            consumer = consumer == null ? Map.of() : Map.copyOf(consumer);
+        }
     }
 
     /** Capacidades que um destino pode exigir no startup ({@code options.require}). */
@@ -230,14 +250,26 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
      * @param routingByOrderingKey RabbitMQ: routing key de cada envio ao exchange é o {@code orderingKey};
      *                        não combina com {@code routingKey}
      * @param confirmTimeout  RabbitMQ: espera máxima do publisher confirm (padrão 30 s)
+     * @param deliveryCountLimit Kafka: {@code group.share.delivery.count.limit} do share group (padrão 5, mínimo 3); o
+     *                        {@code lease} é o {@code share.record.lock.duration.ms} do grupo (padrão 30 s)
      */
     public record Options(Set<Requirement> require, Boolean sessions, Redelivery redelivery, Long maxMessageBytes,
                           Duration ackDeadline, Boolean ordered, Boolean exactlyOnce, Boolean deadLetterQueue,
-                          Duration lease, String routingKey, Boolean routingByOrderingKey, Duration confirmTimeout) {
+                          Duration lease, String routingKey, Boolean routingByOrderingKey, Duration confirmTimeout,
+                          Integer deliveryCountLimit) {
 
         public static final Options NONE = new Options(null, null, null, null, null, null, null, null, null, null,
-                null, null);
+                null, null, null);
 
+        /** Sem as opções do Kafka. */
+        public Options(Set<Requirement> require, Boolean sessions, Redelivery redelivery, Long maxMessageBytes,
+                       Duration ackDeadline, Boolean ordered, Boolean exactlyOnce, Boolean deadLetterQueue,
+                       Duration lease, String routingKey, Boolean routingByOrderingKey, Duration confirmTimeout) {
+            this(require, sessions, redelivery, maxMessageBytes, ackDeadline, ordered, exactlyOnce, deadLetterQueue, lease,
+                    routingKey, routingByOrderingKey, confirmTimeout, null);
+        }
+
+        @ConstructorBinding
         public Options {
             require = require == null ? Set.of() : Set.copyOf(require);
         }
@@ -282,12 +314,23 @@ public record MessagingProperties(Map<String, Provider> providers, Map<String, S
      * Criado por {@link Endpoints#resolve}, nunca ligado a properties.
      *
      * @param queue no AWS, o nome da fila, resolvido para a URL pela conexão
+     * @param deliveryCountLimit Kafka: limite de entregas do share group; {@code null} nos outros provedores
      */
     public record Destination(String queueUrl, String topicArn, String queue, String topic, String subscription,
                               Set<Requirement> require, boolean sessions, Redelivery redelivery, Long maxMessageBytes,
                               Duration ackDeadline, boolean ordered, boolean exactlyOnce, boolean deadLetterQueue,
                               Duration lease, String routingKey, boolean routingByOrderingKey,
-                              Duration confirmTimeout) {
+                              Duration confirmTimeout, Integer deliveryCountLimit) {
+
+        /** Sem as opções do Kafka. */
+        public Destination(String queueUrl, String topicArn, String queue, String topic, String subscription,
+                           Set<Requirement> require, boolean sessions, Redelivery redelivery, Long maxMessageBytes,
+                           Duration ackDeadline, boolean ordered, boolean exactlyOnce, boolean deadLetterQueue,
+                           Duration lease, String routingKey, boolean routingByOrderingKey, Duration confirmTimeout) {
+            this(queueUrl, topicArn, queue, topic, subscription, require, sessions, redelivery, maxMessageBytes,
+                    ackDeadline, ordered, exactlyOnce, deadLetterQueue, lease, routingKey, routingByOrderingKey,
+                    confirmTimeout, null);
+        }
 
         public Destination {
             require = require == null ? Set.of() : Set.copyOf(require);

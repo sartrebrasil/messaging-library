@@ -3,6 +3,7 @@ package com.example.messaging.inbox.spring;
 import com.example.messaging.inbox.DelayedStrategy;
 import com.example.messaging.inbox.EnvelopeMode;
 import com.example.messaging.inbox.Ordering;
+import com.example.messaging.inbox.ThreadKind;
 import com.example.messaging.inbox.PayloadDeserializationException;
 import com.example.messaging.inbox.retry.BackoffSpec;
 import com.example.messaging.inbox.retry.ThrowableTypes;
@@ -30,7 +31,7 @@ final class InboxConfig {
             IllegalArgumentException.class.getName());
 
     /** A queue band before its destination is looked up. */
-    record QueueBand(Duration delay, String destination) {
+    record QueueBand(Duration delay, String destination, boolean relay, String source) {
     }
 
     /**
@@ -51,7 +52,8 @@ final class InboxConfig {
                     List<Class<? extends Throwable>> skipImmediate, List<Class<? extends Throwable>> retryable,
                     boolean idempotency, Duration completedTtl, Duration reservationTtl,
                     int maxMessagesPerPoll, Duration pollWait, Duration maxProcessing, Duration shutdownTimeout,
-                    int keyLanes, int deadLetterMaxAttempts, Duration deadLetterInterval, int deadLetterMaxPerPass) {
+                    int keyLanes, int deadLetterMaxAttempts, Duration deadLetterInterval, int deadLetterMaxPerPass,
+                    ThreadKind threads) {
     }
 
     private InboxConfig() {
@@ -104,7 +106,13 @@ final class InboxConfig {
                 if (q.getDelay() == null || q.getDestination() == null) {
                     problems.add(prefix + ".retry.delayed.queues[" + i + "] needs delay and destination");
                 } else {
-                    queues.add(new QueueBand(q.getDelay(), q.getDestination()));
+                    boolean relay = Boolean.TRUE.equals(q.getRelay());
+                    if (!relay && q.getSource() != null) {
+                        problems.add(prefix + ".retry.delayed.queues[" + i + "].source only applies with relay: true");
+                    }
+                    // the share group of the relay: one per consumer and band delay, so every instance shares the band
+                    queues.add(new QueueBand(q.getDelay(), q.getDestination(), relay, !relay ? null
+                            : q.getSource() != null ? q.getSource() : name + ".retry." + shortDelay(q.getDelay())));
                 }
             }
         }
@@ -175,7 +183,13 @@ final class InboxConfig {
                 first(c.getEnvelope(), d.getEnvelope(), EnvelopeMode.AUTO), includeMessage, immediate, delayed,
                 delayedMaxSet, strategy, List.copyOf(queues), nonRetryable, skipImmediate, retryable, idempotency,
                 completedTtl, reservationTtl, maxMessages, pollWait, maxProcessing, shutdownTimeout, keyLanes,
-                deadLetterAttempts, deadLetterInterval, deadLetterMaxPerPass);
+                deadLetterAttempts, deadLetterInterval, deadLetterMaxPerPass,
+                first(c.getThreads(), d.getThreads(), ThreadKind.PLATFORM));
+    }
+
+    /** {@code 30s}, {@code 5m}-style label of a band delay for names: whole seconds, else milliseconds. */
+    private static String shortDelay(Duration delay) {
+        return delay.toMillis() % 1000 == 0 ? delay.toSeconds() + "s" : delay.toMillis() + "ms";
     }
 
     private static void forbiddenInDefaults(ConsumerOptions d, List<String> problems) {

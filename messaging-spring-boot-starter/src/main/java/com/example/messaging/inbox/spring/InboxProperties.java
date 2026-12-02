@@ -3,6 +3,7 @@ package com.example.messaging.inbox.spring;
 import com.example.messaging.inbox.DelayedStrategy;
 import com.example.messaging.inbox.EnvelopeMode;
 import com.example.messaging.inbox.Ordering;
+import com.example.messaging.inbox.ThreadKind;
 import com.example.messaging.spring.MessagingProperties;
 import org.springframework.boot.context.properties.bind.BindHandler;
 import org.springframework.boot.context.properties.bind.Bindable;
@@ -88,6 +89,8 @@ public class InboxProperties {
         private Map<String, Object> batch;
         /** Lanes processing one receive in parallel, by orderingKey (ADR-0016); 1 = in sequence. */
         private Integer keyLanes;
+        /** Workers and key lanes on {@code platform} (default) or {@code virtual} threads; measure before turning it on. */
+        private ThreadKind threads;
 
         public Boolean getEnabled() {
             return enabled;
@@ -255,6 +258,14 @@ public class InboxProperties {
 
         public void setKeyLanes(Integer keyLanes) {
             this.keyLanes = keyLanes;
+        }
+
+        public ThreadKind getThreads() {
+            return threads;
+        }
+
+        public void setThreads(ThreadKind threads) {
+            this.threads = threads;
         }
     }
 
@@ -445,6 +456,26 @@ public class InboxProperties {
 
         private Duration delay;
         private String destination;
+        /** Run a {@code DelayRelay} on this band, for brokers with no TTL (Kafka; ADR-0018). */
+        private Boolean relay;
+        /** Receive address of the band for the relay: the subscription (share group); default {@code <receiver>.retry.<delay>}. */
+        private String source;
+
+        public Boolean getRelay() {
+            return relay;
+        }
+
+        public void setRelay(Boolean relay) {
+            this.relay = relay;
+        }
+
+        public String getSource() {
+            return source;
+        }
+
+        public void setSource(String source) {
+            this.source = source;
+        }
 
         public Duration getDelay() {
             return delay;

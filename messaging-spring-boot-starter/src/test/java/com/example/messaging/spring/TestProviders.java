@@ -16,6 +16,7 @@ public final class TestProviders {
             case GCP -> new MessagingProperties.GcpProvider(type, "p");
             case ACTIVEMQ_CLASSIC, ARTEMIS -> new MessagingProperties.JmsProvider(type);
             case RABBITMQ -> new MessagingProperties.RabbitProvider(type);
+            case KAFKA -> new MessagingProperties.KafkaProvider(type, null);
         };
     }
 }

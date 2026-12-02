@@ -159,6 +159,20 @@ class InboxAutoConfigurationTest {
     }
 
     @Test
+    void relayQueueStartsRelayWithDefaultSource() {
+        runner.withUserConfiguration(Functional.class).withPropertyValues(
+                        C + "retry.delayed.strategy=retry-queues",
+                        C + "retry.delayed.queues[0].delay=1s", C + "retry.delayed.queues[0].destination=q-fast",
+                        C + "retry.delayed.queues[0].relay=true")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    // the relay opens its own receiver on the band, in the share group named after the consumer and delay
+                    await(() -> Broker.REQUESTED.contains("receiver billing-orders.retry.0.relay group=billing-orders.retry.1s"));
+                    assertThat(Broker.REQUESTED).contains("sender billing-orders.retry.0", "sender billing-orders.retry.0.target");
+                });
+    }
+
+    @Test
     void deadLetterPassEndToEnd() {
         runner.withUserConfiguration(Functional.class)
                 .withPropertyValues(C + "retry.dead-letter.interval=200ms")
@@ -390,7 +404,8 @@ class InboxAutoConfigurationTest {
                 @Override
                 public MessageReceiver receiver(String name, String provider, Endpoint endpoint,
                                                 MessageSender deadLetter) {
-                    REQUESTED.add("receiver " + name);
+                    REQUESTED.add("receiver " + name + (endpoint.subscription() == null ? ""
+                            : " group=" + endpoint.subscription()));
                     return messaging.receiver(endpoint.destination());
                 }
 

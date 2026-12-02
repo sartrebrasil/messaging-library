@@ -110,7 +110,7 @@ final class ConsumerBuilder {
         ConsumerSettings settings = new ConsumerSettings(c.name(), c.name(), c.concurrency(),
                 c.maxMessagesPerPoll(), c.pollWait(), c.maxProcessing(), c.shutdownTimeout(), c.ordering(),
                 c.strategy(), c.includeExceptionMessage(), c.keyLanes(), c.deadLetterInterval(),
-                c.deadLetterMaxPerPass());
+                c.deadLetterMaxPerPass(), c.threads());
         InboxIdempotency idempotency = null;
         if (c.idempotency()) {
             Duration reservation = c.reservationTtl() != null ? c.reservationTtl()
@@ -132,8 +132,8 @@ final class ConsumerBuilder {
         List<RetryQueue> queues = new ArrayList<>();
         for (int i = 0; i < c.queues().size(); i++) {
             InboxConfig.QueueBand q = c.queues().get(i);
-            queues.add(new RetryQueue(q.delay(),
-                    destinations.sender(c.name() + ".retry." + i, c.provider(), copy(q.destination()))));
+            MessageSender band = destinations.sender(c.name() + ".retry." + i, c.provider(), copy(q.destination()));
+            queues.add(new RetryQueue(q.delay(), band, q.relay() ? relay(c, i, q) : null));
         }
         // level 3 (ADR-0002): the passes read the DLQ under the name of its sender, so metrics and health group them
         Supplier<MessageReceiver> deadLetterReceivers = readableDeadLetter(c)
@@ -144,6 +144,19 @@ final class ConsumerBuilder {
                 deadLetterReceivers);
         return new InboxConsumer(settings, pipeline, broker, stop, clock, () -> ThreadLocalRandom.current().nextDouble(),
                 observers.apply(c), passObservers.apply(c));
+    }
+
+    /**
+     * The {@code DelayRelay} of a band (ADR-0018): it reads the band through its share group and forwards to the main
+     * destination. Receivers are opened by the relay thread, one for the band; the sender is the starter's, never closed
+     * by the inbox.
+     */
+    private RetryQueue.Relay relay(InboxConfig.Consumer c, int index, InboxConfig.QueueBand band) {
+        Endpoint source = new Endpoint(band.destination(), band.source(), null, c.endpoint().options());
+        MessageSender target = destinations.sender(c.name() + ".retry." + index + ".target", c.provider(),
+                new Endpoint(c.endpoint().destination(), null, null, null));
+        return new RetryQueue.Relay(
+                () -> destinations.receiver(c.name() + ".retry." + index + ".relay", c.provider(), source, null), target);
     }
 
     /**

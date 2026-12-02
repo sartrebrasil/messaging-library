@@ -72,6 +72,12 @@
     </dependency>
     <dependency>
       <groupId>com.example.messaging</groupId>
+      <artifactId>messaging-kafka</artifactId>
+      <version>${project.version}</version>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>com.example.messaging</groupId>
       <artifactId>messaging-rabbitmq</artifactId>
       <version>${project.version}</version>
       <optional>true</optional>

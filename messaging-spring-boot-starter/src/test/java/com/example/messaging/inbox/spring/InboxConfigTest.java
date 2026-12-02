@@ -77,6 +77,44 @@ class InboxConfigTest {
     }
 
     @Test
+    void threadsPropertyReachesConsumerSettings() {
+        var defaulted = single(Map.of(C + "destination", "orders", C + "failed", "f"));
+        var fromDefaults = single(Map.of(D + "threads", "virtual", C + "destination", "orders", C + "failed", "f"));
+        var own = single(Map.of(D + "threads", "virtual", C + "threads", "platform",
+                C + "destination", "orders", C + "failed", "f"));
+
+        assertThat(defaulted.threads()).isEqualTo(com.example.messaging.inbox.ThreadKind.PLATFORM);
+        assertThat(fromDefaults.threads()).isEqualTo(com.example.messaging.inbox.ThreadKind.VIRTUAL);
+        assertThat(own.threads()).isEqualTo(com.example.messaging.inbox.ThreadKind.PLATFORM);
+    }
+
+    @Test
+    void relayBandGetsTheDefaultSourceAndOtherBandsNone() {
+        var consumer = single(kv(C + "destination", "orders", C + "failed", "f",
+                C + "retry.delayed.strategy", "retry-queues",
+                C + "retry.delayed.queues[0].delay", "30s", C + "retry.delayed.queues[0].destination", "orders-30s",
+                C + "retry.delayed.queues[0].relay", "true",
+                C + "retry.delayed.queues[1].delay", "5m", C + "retry.delayed.queues[1].destination", "orders-5m",
+                C + "retry.delayed.queues[1].relay", "true", C + "retry.delayed.queues[1].source", "grupo-5m",
+                C + "retry.delayed.queues[2].delay", "1h", C + "retry.delayed.queues[2].destination", "orders-1h"));
+
+        assertThat(consumer.queues().get(0).relay()).isTrue();
+        assertThat(consumer.queues().get(0).source()).isEqualTo("billing-orders.retry.30s");
+        assertThat(consumer.queues().get(1).source()).isEqualTo("grupo-5m");
+        assertThat(consumer.queues().get(2).relay()).isFalse();
+        assertThat(consumer.queues().get(2).source()).isNull();
+    }
+
+    @Test
+    void sourceWithoutRelayIsAProblem() {
+        assertThatThrownBy(() -> resolve(Map.of(C + "destination", "orders", C + "failed", "f",
+                C + "retry.delayed.strategy", "retry-queues",
+                C + "retry.delayed.queues[0].delay", "30s", C + "retry.delayed.queues[0].destination", "orders-30s",
+                C + "retry.delayed.queues[0].source", "grupo")))
+                .hasMessageContaining("queues[0].source only applies with relay: true");
+    }
+
+    @Test
     void deadLetterDefaults() {
         var consumer = single(Map.of(C + "destination", "orders", C + "failed", "f", C + "dead-letter", "dlq"));
 
@@ -182,6 +220,15 @@ class InboxConfigTest {
     void providersAndSendersAreNotThisBinding() {
         assertThat(bind(Map.of("messaging.providers.aws.type", "aws", "messaging.senders.s.destination", "q"))
                 .getConsumers()).isEmpty();
+    }
+
+    /** {@code Map.of} stops at ten pairs. */
+    private static Map<String, String> kv(String... pairs) {
+        Map<String, String> map = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            map.put(pairs[i], pairs[i + 1]);
+        }
+        return map;
     }
 
     private static InboxConfig.Consumer single(Map<String, String> values) {

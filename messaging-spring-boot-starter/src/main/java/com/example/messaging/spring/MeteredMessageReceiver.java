@@ -5,6 +5,7 @@ import com.example.messaging.Capabilities;
 import com.example.messaging.KeepAlive;
 import com.example.messaging.MessageReceiver;
 import com.example.messaging.ReceivedMessage;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -28,8 +29,24 @@ final class MeteredMessageReceiver implements MessageReceiver {
     private final String destination;
     private final MeterRegistry meters;
     private final DistributionSummary batchSize;
+    /** Kafka: the share group limit; a message delivered on it is archived by the broker if it is not settled. */
+    private final Counter lastDelivery;
+    private final Integer deliveryCountLimit;
 
     MeteredMessageReceiver(MessageReceiver delegate, String provider, String destination, MeterRegistry meters) {
+        this(delegate, provider, destination, meters, null);
+    }
+
+    /**
+     * @param deliveryCountLimit when set, {@code messaging.receive.last.delivery} counts the messages delivered with
+     *                           {@code deliveryCount == limit}, so an alert can watch them
+     */
+    MeteredMessageReceiver(MessageReceiver delegate, String provider, String destination, MeterRegistry meters,
+                           Integer deliveryCountLimit) {
+        this.deliveryCountLimit = deliveryCountLimit;
+        this.lastDelivery = deliveryCountLimit == null ? null : Counter.builder("messaging.receive.last.delivery")
+                .description("messages delivered on the last delivery the broker allows")
+                .tag("provider", provider).tag("destination", destination).register(meters);
         this.delegate = delegate;
         this.provider = provider;
         this.destination = destination;
@@ -42,6 +59,10 @@ final class MeteredMessageReceiver implements MessageReceiver {
     public List<ReceivedMessage> receive(int maxMessages, Duration maxWait) {
         List<ReceivedMessage> messages = timed("messaging.receive.duration", null, () -> delegate.receive(maxMessages, maxWait));
         batchSize.record(messages.size());
+        if (lastDelivery != null) {
+            messages.stream().filter(m -> m.deliveryCount().orElse(0) == deliveryCountLimit)
+                    .forEach(m -> lastDelivery.increment());
+        }
         return messages;
     }
 

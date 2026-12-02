@@ -35,17 +35,23 @@ public final class Endpoints {
     static final Map<String, Set<Type>> ACCEPTED = Map.ofEntries(
             Map.entry("require", EnumSet.allOf(Type.class)),
             Map.entry("max-message-bytes", EnumSet.of(Type.AWS, Type.AZURE, Type.ACTIVEMQ_CLASSIC, Type.ARTEMIS,
-                    Type.RABBITMQ)),
+                    Type.RABBITMQ, Type.KAFKA)),
             Map.entry("sessions", EnumSet.of(Type.AZURE)),
             Map.entry("dead-letter-queue", EnumSet.of(Type.AZURE)),
             Map.entry("redelivery", EnumSet.of(Type.AZURE, Type.ACTIVEMQ_CLASSIC, Type.ARTEMIS, Type.RABBITMQ)),
             Map.entry("ack-deadline", EnumSet.of(Type.GCP)),
             Map.entry("ordered", EnumSet.of(Type.GCP)),
             Map.entry("exactly-once", EnumSet.of(Type.GCP)),
-            Map.entry("lease", EnumSet.of(Type.ACTIVEMQ_CLASSIC, Type.ARTEMIS, Type.RABBITMQ)),
+            Map.entry("lease", EnumSet.of(Type.ACTIVEMQ_CLASSIC, Type.ARTEMIS, Type.RABBITMQ, Type.KAFKA)),
             Map.entry("routing-key", EnumSet.of(Type.RABBITMQ)),
             Map.entry("routing-by-ordering-key", EnumSet.of(Type.RABBITMQ)),
-            Map.entry("confirm-timeout", EnumSet.of(Type.RABBITMQ)));
+            Map.entry("confirm-timeout", EnumSet.of(Type.RABBITMQ)),
+            Map.entry("delivery-count-limit", EnumSet.of(Type.KAFKA)));
+
+    /** {@code group.share.delivery.count.limit} padrão do Kafka; o do receiver ({@code KafkaShareMessageReceiver}). */
+    private static final int KAFKA_DEFAULT_DELIVERY_COUNT_LIMIT = 5;
+    /** Com menos, o orçamento da inbox (1 entrega por mensagem mais lease vencido e shutdown) não cabe (ADR-0012). */
+    private static final int KAFKA_MIN_DELIVERY_COUNT_LIMIT = 3;
 
     private Endpoints() {
     }
@@ -129,6 +135,19 @@ public final class Endpoints {
                             + ".project");
                 }
             }
+            case KAFKA -> {
+                // o destino é sempre um tópico; receber exige o share group (a subscription)
+                if (e.kind() == Kind.QUEUE) {
+                    problems.add(key + ".kind não se aplica a este provedor (o Kafka só tem tópicos)");
+                }
+                topic = dest;
+                if (receive) {
+                    subscription = e.subscription();
+                    if (subscription == null || subscription.isBlank()) {
+                        problems.add(key + ".subscription é obrigatória para receber do Kafka: o share group");
+                    }
+                }
+            }
             case AZURE, ACTIVEMQ_CLASSIC, ARTEMIS, RABBITMQ -> {
                 if (receive ? e.subscription() != null : e.kind() == Kind.TOPIC) {
                     topic = dest;
@@ -146,7 +165,9 @@ public final class Endpoints {
         Destination d = new Destination(queueUrl, topicArn, queue, topic, subscription, o.require(),
                 is(o.sessions()), o.redelivery(), o.maxMessageBytes(), o.ackDeadline(), is(o.ordered()),
                 is(o.exactlyOnce()), is(o.deadLetterQueue()), o.lease(), o.routingKey(),
-                is(o.routingByOrderingKey()), o.confirmTimeout());
+                is(o.routingByOrderingKey()), o.confirmTimeout(),
+                type == Type.KAFKA && receive && o.deliveryCountLimit() == null ? Integer.valueOf(KAFKA_DEFAULT_DELIVERY_COUNT_LIMIT)
+                        : o.deliveryCountLimit());
         validateOptions(key + ".options", type, d, receive, problems);
         return d;
     }
@@ -193,6 +214,13 @@ public final class Endpoints {
             case RABBITMQ -> {
                 if (d.redelivery() == Redelivery.RESCHEDULE) {
                     problems.add(prefix + ".redelivery=RESCHEDULE: o RabbitMQ não tem atraso no nack");
+                }
+            }
+            case KAFKA -> {
+                if (d.deliveryCountLimit() != null && d.deliveryCountLimit() < KAFKA_MIN_DELIVERY_COUNT_LIMIT) {
+                    problems.add(prefix + ".delivery-count-limit precisa ser pelo menos " + KAFKA_MIN_DELIVERY_COUNT_LIMIT
+                            + ": o broker arquiva o record em silêncio depois do limite e a inbox gasta entregas na "
+                            + "devolução, no lease vencido e no shutdown (veja o README, Kafka)");
                 }
             }
             default -> {
