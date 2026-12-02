@@ -2,7 +2,7 @@
 
 Abstração de filas e tópicos para Java 21: uma API única sobre os SDKs oficiais da AWS
 (SQS, SNS), da Azure (Service Bus) e do Google Cloud (Pub/Sub), e sobre o cliente Jakarta Messaging
-do ActiveMQ (Classic e Artemis) e do RabbitMQ. Trocar de provedor muda a
+do ActiveMQ (Classic e Artemis), do RabbitMQ e do Kafka (share groups). Trocar de provedor muda a
 dependência e a configuração, não o código. O que não dá para igualar entre provedores fica
 explícito em `Capabilities`.
 
@@ -24,6 +24,7 @@ idempotência. Ele entrega `receive`, `ack`, `nack`, lease e dead letter; o loop
 | `messaging-gcp` | Pub/Sub: publisher com ordem e pull síncrono. |
 | `messaging-jms` | ActiveMQ Classic e Artemis por Jakarta Messaging (`JmsDialect`): fila e tópico, com lease controlado pela lib (ADR-0009). Exige o cliente do broker na aplicação: `org.apache.activemq:activemq-client` ou `artemis-jakarta-client`. |
 | `messaging-rabbitmq` | RabbitMQ (AMQP 0-9-1, `amqp-client` sem Netty): fila e exchange, receive por `basicGet`, lease controlado pela lib (ADR-0009). |
+| `messaging-kafka` | Kafka por share groups (KIP-932, `kafka-clients` 4.2+): tópico e share group, ack por mensagem, lease controlado pela lib, `nack` na última entrega vira dead letter (ADR-0012). Alvo: Confluent ou Apache Kafka 4.2+; Amazon MSK fora do escopo. |
 | `messaging-spring-boot-starter` | Providers, senders e receivers por properties (`messaging.*`), métricas, `traceparent` e health; os receivers (`messaging.receivers`) sobem quando `messaging-inbox` e Jackson 3 estão na aplicação. Liga cada provedor cujo adapter está no classpath; os adapters não dependem de Spring. Spring Boot 4. |
 | `messaging-inbox` | Consumo sobre `MessageReceiver`: loop de polling, envelope (CloudEvents, outbox, raw), retry em três níveis, DLQ e `failed`, idempotência e redrive. Somente JDK. Guia em [`messaging-inbox/README.md`](messaging-inbox/README.md). Em desenvolvimento. |
 | `messaging-bom` | Alinha as versões dos módulos acima. |
@@ -95,6 +96,13 @@ MessageReceiver receiver = new JmsMessageReceiver(connection, dialect,
         dialect.subscriptionQueue("VirtualTopic.eventos", "faturamento"),   // Artemis: "eventos::faturamento"
         Duration.ofSeconds(60), 10, JmsMessageReceiver.Redelivery.IMMEDIATE, dlqSender);
 
+// Kafka (share groups): o Producer é da aplicação; o receiver é dono do ShareConsumer, que precisa estar em ack explícito
+MessageSender sender = KafkaMessageSender.forTopic(producer, "pedidos", KafkaMessageSender.DEFAULT_MAX_MESSAGE_BYTES);
+MessageReceiver receiver = new KafkaShareMessageReceiver(
+        new KafkaShareConsumer<>(KafkaShareMessageReceiver.consumerConfig(
+                Map.of("bootstrap.servers", bootstrap, "group.id", "faturamento"))),   // o share group
+        "pedidos", Duration.ofSeconds(30), 5, dlqSender);                             // lock e delivery-count-limit do grupo
+
 // RabbitMQ: a Connection é de quem a criou; a subscription é a fila ligada ao exchange
 MessageSender sender = RabbitMessageSender.forQueue(connection, "pedidos", RabbitMessageSender.DEFAULT_MAX_MESSAGE_BYTES);
 MessageSender topic = RabbitMessageSender.forExchange(connection, "eventos", "pedido.criado", 1024 * 1024);
@@ -134,15 +142,15 @@ Regras comuns:
 `sender.capabilities()` e `receiver.capabilities()` devolvem isso em tempo de execução, e o
 starter pode exigir no startup (`require`).
 
-| | SQS | SNS | Service Bus | Pub/Sub | ActiveMQ (Classic e Artemis) | RabbitMQ |
-|---|---|---|---|---|---|---|
-| Tamanho máximo | 1 MiB (corpo + atributos) | `MaximumMessageSize` do tópico (256 KiB padrão, até 1 MiB) | 256 KB Standard; Premium configurável | 10 MB | Configurado no sender (Classic: `maxFrameSize` do broker, 100 MiB padrão) | Configurado no sender (`max_message_size` do broker, 16 MiB padrão no 4.x) |
-| `nack` com atraso | Sim, até 12 h desde o primeiro receive | Não se aplica | Só em `RESCHEDULE` (cópia agendada), sem sessions | Sim, até 600 s | Só em `SCHEDULED` (cópia agendada; no Classic, exige `schedulerSupport` no broker), até 12 h | Não: `nack` é sempre imediato |
-| Dead letter explícito | Cópia para o sender de DLQ + ack | Não se aplica | Nativo | Cópia para o sender de DLQ + ack | Cópia para o sender de DLQ + ack | Cópia para o sender de DLQ + ack |
-| Ordem por `orderingKey` | Só FIFO | Só FIFO | Só com sessions | Sim (subscription com ordering) | `JMSXGroupID`, só em `IMMEDIATE` | Não |
-| Deduplicação por `deduplicationId` | Só FIFO (5 min) | Só FIFO | Sim (duplicate detection na entidade) | Não | Só Artemis (`_AMQ_DUPL_ID`) | Não |
-| `ack` com lease vencido lança erro | Não | Não se aplica | Sim | Só com exactly-once | Sim (lease local) | Sim (lease local) |
-| Lease | Visibility timeout da fila | Não se aplica | Lock duration (máx. 5 min); com sessions, o lock da session | Ack deadline da subscription (10–600 s) | Prazo local do receiver (padrão 60 s): vencido, a session fecha e o broker reentrega | Prazo local do receiver (padrão 60 s): vencido, `basicNack(requeue)` |
+| | SQS | SNS | Service Bus | Pub/Sub | ActiveMQ (Classic e Artemis) | RabbitMQ | Kafka (share groups) |
+|---|---|---|---|---|---|---|---|
+| Tamanho máximo | 1 MiB (corpo + atributos) | `MaximumMessageSize` do tópico (256 KiB padrão, até 1 MiB) | 256 KB Standard; Premium configurável | 10 MB | Configurado no sender (Classic: `maxFrameSize` do broker, 100 MiB padrão) | Configurado no sender (`max_message_size` do broker, 16 MiB padrão no 4.x) | Configurado no sender (padrão 1 MiB; alinhe a `max.request.size` e `message.max.bytes`) |
+| `nack` com atraso | Sim, até 12 h desde o primeiro receive | Não se aplica | Só em `RESCHEDULE` (cópia agendada), sem sessions | Sim, até 600 s | Só em `SCHEDULED` (cópia agendada; no Classic, exige `schedulerSupport` no broker), até 12 h | Não: `nack` é sempre imediato | Não: `nack` é sempre imediato (`RELEASE`); um atraso lança `IllegalArgumentException` |
+| Dead letter explícito | Cópia para o sender de DLQ + ack | Não se aplica | Nativo | Cópia para o sender de DLQ + ack | Cópia para o sender de DLQ + ack | Cópia para o sender de DLQ + ack | Cópia para o sender de DLQ + ack; `nack` na última entrega vira dead letter (`delivery-count-limit`) |
+| Ordem por `orderingKey` | Só FIFO | Só FIFO | Só com sessions | Sim (subscription com ordering) | `JMSXGroupID`, só em `IMMEDIATE` | Não | Não (a key só escolhe a partição) |
+| Deduplicação por `deduplicationId` | Só FIFO (5 min) | Só FIFO | Sim (duplicate detection na entidade) | Não | Só Artemis (`_AMQ_DUPL_ID`) | Não | Não |
+| `ack` com lease vencido lança erro | Não | Não se aplica | Sim | Só com exactly-once | Sim (lease local) | Sim (lease local) | Sim (erro por partição no `commitSync`) |
+| Lease | Visibility timeout da fila | Não se aplica | Lock duration (máx. 5 min); com sessions, o lock da session | Ack deadline da subscription (10–600 s) | Prazo local do receiver (padrão 60 s): vencido, a session fecha e o broker reentrega | Prazo local do receiver (padrão 60 s): vencido, `basicNack(requeue)` | Lock do share group (`share.record.lock.duration.ms`, padrão 30 s), renovado com `RENEW` pelo `keepAlive` |
 
 O Service Bus com sessions segura uma session por instância de receiver: paralelismo entre
 sessions é ter mais instâncias. Como ele não tem atraso no `nack` com ordem, quem consome espera
@@ -157,6 +165,19 @@ Os dois brokers criam destinos no primeiro uso, por padrão. Com auto-create lig
 `checkAccess` informa destino inexistente. No Artemis, a fila multicast de uma subscription precisa
 existir antes do primeiro envio. No Java 21, o `receive` dos clientes prende a carrier thread de uma
 virtual thread durante o `maxWait`; no Java 24+ não prende.
+
+No Kafka, o broker precisa ser **Apache Kafka 4.2 ou superior** (Confluent Cloud: GA; o Amazon MSK fica fora do
+escopo) e o `kafka-clients` também: o Spring Boot 4 pode gerenciar uma versão anterior, então a aplicação precisa
+sobrescrever `kafka.version` (ou a versão do `kafka-clients`) para 4.2 ou mais. O share group, o lock
+(`share.record.lock.duration.ms`) e o limite de entregas (`share.delivery.count.limit`) são do broker, como as filas
+são do Terraform; a lib não cria tópicos nem configura grupos. O consumo não tem ordem. O broker **arquiva o record em
+silêncio** depois do limite de entregas (padrão 5, no máximo 25): o receiver recebe o limite do grupo, e um `nack` na
+última entrega vira dead letter com o motivo `delivery-count-limit` em vez de perder a mensagem (precisa de sender de DLQ;
+sem ele, só log de erro). Por isso os share groups da DLQ e da `failed` precisam do limite no máximo (25), porque os
+passes de nível 3 e o redrive devolvem com `nack(0)`. O receiver mantém os records em mãos entre `poll`s: o cliente exige
+ack de tudo antes do próximo `poll`, e um `RENEW` só devolve o record para ack no `poll` seguinte (spike F10). O
+`keepAlive` funciona, então, mesmo com o worker preso no handler. O retry persistente de nível 2 usa o `DelayRelay` da
+inbox (`relay: true` na faixa), porque o Kafka não tem atraso nem TTL.
 
 No RabbitMQ, o receiver faz pull com `basicGet`, sem consumer registrado. Com a fila vazia, tenta
 de novo a cada 100 ms até `maxWait`. Um receiver parado não segura mensagens. `deliveryCount` só
@@ -202,7 +223,7 @@ Adicione o starter e os adapters dos provedores usados:
 messaging:
   providers:                   # só o tipo: o cliente de cada um é um bean da aplicação (veja "Clientes nativos")
     aws:
-      type: aws                # aws | azure | gcp | activemq-classic | artemis | rabbitmq
+      type: aws                # aws | azure | gcp | activemq-classic | artemis | rabbitmq | kafka
     azure:
       type: azure
     gcp:
@@ -241,12 +262,13 @@ receber de um tópico, `kind: topic` para enviar a um, e `options` com as opçõ
 | `activemq-classic` | `kind: topic`: Virtual Topic (`VirtualTopic.*`); senão fila | com `subscription`: fila `Consumer.<subscription>.<topic>`; senão fila |
 | `artemis` | `kind: topic`: endereço multicast; senão fila | com `subscription`: FQQN `<topic>::<subscription>`; senão fila |
 | `rabbitmq` | `kind: topic`: exchange (com `options.routing-key`); senão fila | com `subscription`: a fila ligada ao exchange; senão fila |
+| `kafka` | tópico | `destination` é o tópico e `subscription` é o share group (obrigatória) |
 
 `options`: `require`, `max-message-bytes` (SNS, Service Bus, ActiveMQ e RabbitMQ), `sessions` e
 `dead-letter-queue` (Service Bus; esta só para receber, da DLQ nativa), `redelivery: abandon |
 reschedule` (Service Bus e ActiveMQ), `ack-deadline`, `ordered` e `exactly-once` (Pub/Sub), `lease`
 (ActiveMQ e RabbitMQ, padrão 60 s), `routing-key`, `routing-by-ordering-key` e `confirm-timeout`
-(RabbitMQ, padrão 30 s). Cada opção vale só para os provedores listados; uma opção definida num
+(RabbitMQ, padrão 30 s), `max-message-bytes` e `lease` (o lock do grupo, padrão 30 s) também no Kafka, e `delivery-count-limit` (só Kafka, padrão 5, mínimo 3: o startup recusa menos). Cada opção vale só para os provedores listados; uma opção definida num
 provedor que não a aceita derruba o startup (`messaging.receivers.<n>.options.<opção> não se aplica ao
 provedor <tipo>; vale para: ...`). `false`, `abandon` e conjunto vazio contam como não definidos. No RabbitMQ, com
 `routing-by-ordering-key: true`, a routing key de cada envio é o `orderingKey` da mensagem, e o
@@ -284,6 +306,8 @@ da aplicação, junto do resto da infraestrutura dela.
 | `gcp` | `com.google.api.gax.rpc.TransportChannelProvider` | Não: sem ele, o canal padrão do SDK |
 | `activemq-classic`, `artemis` | `jakarta.jms.ConnectionFactory` | Sim |
 | `rabbitmq` | `com.rabbitmq.client.ConnectionFactory` | Sim |
+| `kafka` | `org.apache.kafka.clients.producer.Producer<byte[], byte[]>` | Sim, compartilhado pelos senders |
+| `kafka` | `Function<String, ShareConsumer<byte[], byte[]>>` (o argumento é o share group) | Não: sem ele, o starter cria um `KafkaShareConsumer` por receiver a partir de `messaging.providers.<n>.consumer` (`bootstrap.servers`, segurança...), com `share.acknowledgement.mode=explicit` e o `group.id` forçados |
 
 No GCP, o starter cria o cliente de administração de tópicos no startup: sem `CredentialsProvider` e sem
 Application Default Credentials na máquina, o startup falha mesmo que o provider ainda não tenha destinos.
@@ -419,6 +443,7 @@ Chaves removidas, chave desconhecida e campo de outro tipo, de todos os provider
 | Pub/Sub | `roles/pubsub.publisher` | `roles/pubsub.subscriber` | Nenhuma extra (`TestIamPermissions`) |
 | ActiveMQ Classic | `write` | `read` (e `write` na fila, para o `nack` em `SCHEDULED`) | Leitura das advisories (`ActiveMQ.Advisory.>`) |
 | ActiveMQ Artemis | `send` | `consume` (e `send` na fila, para o `nack` em `SCHEDULED`) | Nenhuma extra (`queueQuery`/`addressQuery`) |
+| Kafka | `Write` no tópico | `Read` no tópico e no share group (e `Write` no tópico da DLQ, para `deadLetter`) | `Describe` no tópico, com o `Admin` (`messaging.providers.<n>.consumer`) |
 | RabbitMQ | `write` no exchange | `read` na fila (e `write` no exchange da DLQ, para `deadLetter`) | Acesso ao vhost (`queueDeclarePassive`/`exchangeDeclarePassive`; permissão exigida a confirmar) |
 
 O receiver SQS lê o visibility timeout da fila com `GetQueueAttributes`. A DLQ automática por
@@ -437,6 +462,7 @@ duplicate detection e ordering são configuração do destino (Terraform), não 
 | `activemq-client` | 6.2.5 | Verde no `apache/activemq-classic:6.2.0` com `schedulerSupport` |
 | `artemis-jakarta-client` | 2.40.0 | Verde no `apache/activemq-artemis:2.40.0` sem auto-create |
 | `amqp-client` | 5.35.0 (sem Netty) | Verde no `rabbitmq:4.1-management-alpine` (4.1.8) |
+| `kafka-clients` | 4.3.1 | Verde no `apache/kafka:4.3.1` (KRaft, share groups); contratos do core e da inbox |
 | Testcontainers | 2.0.5 | |
 
 Na aplicação, importe o BOM do Spring Boot antes dos BOMs dos SDKs (ADR-0008).

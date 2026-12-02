@@ -156,7 +156,7 @@ final class LoadRunner {
                 Duration.ofMinutes(15), Duration.ofSeconds(10),
                 Ordering.valueOf(p.str("consumer.ordering", "RELAXED").toUpperCase()),
                 DelayedStrategy.valueOf(p.str("consumer.strategy", "AUTO").toUpperCase().replace('-', '_')),
-                false, p.num("consumer.keyLanes", 1), Duration.ofHours(1), 1);
+                false, p.num("consumer.keyLanes", 1), Duration.ofHours(1), 1, p.threads());
         // um retry imediato curto e dois atrasados; esgotados, a mensagem vai à DLQ (sem passes do nível 3)
         RetryPolicy policy = new RetryPolicy(new BackoffSpec(1, Duration.ofMillis(10), 1.0, Duration.ofMillis(10), 0),
                 new BackoffSpec(2, retryDelay, 1.0, retryDelay, 0), true, 0, List.of(), List.of(), List.of());

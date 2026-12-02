@@ -3,6 +3,7 @@
 - Status: aceito
 - Data: 2026-10-04
 - Revisão: 2026-11-05 (o consumo entra como módulo próprio, `messaging-inbox`; o core continua só com o data plane)
+- Revisão: 2026-12-02 (o Kafka entra por share groups, ADR-0012)
 
 ## Contexto
 
@@ -42,8 +43,10 @@ Fora do escopo:
 
 - Criar, alterar ou apagar filas, tópicos, subscriptions, DLQs e permissões. Isso
   é Terraform, como bucket na storage-lib.
-- Kafka, Kinesis, Event Hubs, OCI Streaming: são logs com offset, não filas com
-  lease (ADR-0002). O `messaging-inbox` também não cobre Kafka.
+- Kinesis, Event Hubs, OCI Streaming: são logs com offset, não filas com lease
+  (ADR-0002). O Kafka entrou depois da v1, só por share groups (KIP-932), que dão ack
+  por mensagem e lock com prazo (ADR-0012); o consumer group clássico, com offset
+  cumulativo, continua fora.
 - RabbitMQ, ActiveMQ e IBM MQ: não são serviços de nuvem gerenciados com SDK
   próprio. Podem entrar depois se a API aguentar, sem compromisso. ActiveMQ e
   RabbitMQ entraram depois da v1 (ADR-0009).

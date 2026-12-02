@@ -1,7 +1,7 @@
 # messaging-inbox
 
 Consumo de mensagens com **retry, DLQ, idempotência e métricas iguais em todos os brokers** da messaging-lib: SQS
-(e SNS via SQS), Service Bus, Pub/Sub, ActiveMQ Classic, Artemis e RabbitMQ. Você escreve só o handler; a inbox faz
+(e SNS via SQS), Service Bus, Pub/Sub, ActiveMQ Classic, Artemis, RabbitMQ e Kafka (share groups). Você escreve só o handler; a inbox faz
 o loop de `receive`, renova o lease, tenta de novo quando dá erro e manda para uma fila de falha quando desiste.
 
 > Versão 0.x, em desenvolvimento. O que já existe e o que falta está em [Status](#status-implementado-e-todo).
@@ -227,7 +227,7 @@ Isso vale chave a chave: dá para mudar só `retry.immediate.initial` nos defaul
 | Chave | Padrão | Para que serve |
 |---|---|---|
 | `destination` | — (obrigatória) | Fila, ou tópico com `subscription`. Formato por provedor: [README raiz](../README.md#spring-boot) |
-| `subscription` | — | Receber de um tópico (Service Bus, ActiveMQ, RabbitMQ) |
+| `subscription` | — | Receber de um tópico (Service Bus, ActiveMQ, RabbitMQ); no Kafka é o share group, obrigatório |
 | `provider` | o único | Nome em `messaging.providers` |
 | `options` | — | Opções do provedor (`sessions`, `ack-deadline`, `lease`, `require`...) |
 | `failed` | — (obrigatória) | Fila de falha definitiva |
@@ -237,6 +237,7 @@ Isso vale chave a chave: dá para mudar só `retry.immediate.initial` nos defaul
 | `max-messages-per-poll` | `1` | Mensagens por `receive` |
 | `poll-wait` | `20s` | Espera máxima do `receive` |
 | `key-lanes` | `1` | Paralelismo por `orderingKey` dentro de um `receive` (precisa de `max-messages-per-poll` > 1) |
+| `threads` | `platform` | `virtual`: workers e lanes em virtual threads (Java 21); veja "Virtual threads" |
 | `max-processing` | `15m` | Quanto o lease é renovado por mensagem |
 | `shutdown-timeout` | `30s` | Espera pelos handlers no shutdown |
 | `ordering` | `relaxed` | `strict`: exige broker com ordem (FIFO, sessions, Pub/Sub ordenado) |
@@ -246,7 +247,7 @@ Isso vale chave a chave: dá para mudar só `retry.immediate.initial` nos defaul
 | `idempotency.reservation-ttl` | `max-processing` + esperas do `hold` + 5 min | Validade da reserva em andamento |
 | `retry.immediate.*` | 3 tentativas, 100ms × 2 até 2s, jitter 0.2 | Nível 1 |
 | `retry.delayed.*` | 5 tentativas, 30s × 2 até 15m, jitter 0.2, `strategy: auto` | Nível 2 |
-| `retry.delayed.queues` | — | Faixas de `retry-queues` (`delay` + `destination`) |
+| `retry.delayed.queues` | — | Faixas de `retry-queues` (`delay` + `destination`; `relay: true` e `source` para brokers sem TTL, como o Kafka) |
 | `retry.dead-letter.*` | 3 passadas, `interval` 15m, `max-per-pass` 100 | Nível 3 |
 | `retry.non-retryable` | `PayloadDeserializationException`, `IllegalArgumentException` | **Substitui** a lista padrão (não soma) |
 | `retry.skip-immediate` | vazia | Exceções que pulam o nível 1 |
@@ -258,6 +259,31 @@ Raiz `messaging`:
 - `receivers-enabled: false` desliga todos os receivers (útil por ambiente: `${RECEIVERS_ENABLED:true}`).
 - Chave desconhecida em qualquer nível **derruba o startup**, com a lista de todos os erros. As chaves antigas
   `inbox.*` e `messaging.destinations` também derrubam, com a indicação do que usar.
+
+### Virtual threads
+
+`threads: virtual` roda os workers e as lanes de chave (`key-lanes`) em virtual threads, em vez de threads de plataforma.
+O padrão continua `platform`: no Java 21, um `synchronized` que bloqueia **prende a carrier thread** da virtual thread
+(o pinning só some no Java 24, JEP 491), e os clientes JMS e AMQP usam muito `synchronized`. A passada de nível 3 e o
+`DelayRelay` ficam sempre em threads de plataforma. Meça antes de ligar: o `messaging-loadtest` tem um perfil
+`<broker>-virtual` para cada broker e roda com `-Djdk.tracePinnedThreads=short`, que escreve no log cada pinning.
+
+Medido em 2026-12-02 (Java 21, handler lognormal p50=5ms/p99=50ms, falhas transitórias 5% e poison 1%, `concurrency=4`,
+`max-messages-per-poll=10`, um broker em Docker na mesma máquina; uma execução por profile, então a diferença entre
+perfis é indicativa, não estatística), `-real` contra `-virtual`:
+
+| Broker | Consumo `platform` | Consumo `virtual` | Pinning (`-Djdk.tracePinnedThreads=short`) |
+|---|---|---|---|
+| In-memory | 334 msg/s | 364 msg/s | nenhum |
+| RabbitMQ | 308 msg/s | 328 msg/s | nenhum |
+| SQS (LocalStack) | 260 msg/s | 278 msg/s | nenhum |
+| ActiveMQ Classic | 220 msg/s | 254 msg/s | nenhum |
+| Kafka | 255 msg/s | 270 msg/s | nenhum |
+
+Todos drenaram com os mesmos efeitos finais nos dois perfis. Nenhum pinning apareceu: a thread do worker passa o tempo
+dentro do `receive`, que nesses adapters espera em `ReentrantLock`, `Thread.sleep` ou I/O, e o handler simulado só
+dorme. Isso não prova que o handler real de uma aplicação, ou um cliente JMS com `synchronized` em outro caminho,
+também não prenda: o padrão continua `platform`, e o ganho medido (de 5% a 15%) é pequeno diante do handler de 5 ms.
 
 ## Retry em três níveis
 
@@ -389,6 +415,29 @@ SecurityFilterChain actuator(HttpSecurity http) throws Exception {
 
 ## Topologia no broker
 
+- **`retry-queues` com `relay: true`** (Kafka): o Kafka não tem TTL nem devolve a mensagem de um tópico para outro,
+  então a faixa ganha um `DelayRelay` ([ADR-0018](docs/adr/0018-delay-relay.md)). Cada instância sobe uma thread por
+  faixa, que lê o tópico da faixa pelo share group `source` (padrão `<receiver>.retry.<atraso>`, por exemplo
+  `faturamento.retry.30s`), espera até `enqueuedAt + atraso` segurando o lease com `keepAlive` e copia a mensagem para o
+  tópico principal. Mensagem já vencida (depois de uma queda) vai na hora. Falha no envio devolve a mensagem à faixa; no
+  shutdown, o relay devolve o que segura. O grupo da faixa precisa do limite de entregas no máximo (25): o relay
+  devolve com `nack(0)`.
+
+  ```yaml
+  messaging.receivers.faturamento:
+    destination: pedidos
+    subscription: faturamento          # share group
+    failed: pedidos-failed
+    retry.delayed:
+      strategy: retry-queues
+      queues:
+        - { delay: 30s, destination: pedidos-retry-30s, relay: true }   # source: faturamento.retry.30s
+        - { delay: 5m,  destination: pedidos-retry-5m,  relay: true }
+  ```
+
+  A vazão de uma faixa é limitada pelos locks que o relay segura ao mesmo tempo (`max-messages-per-poll` do receiver) e
+  cada um precisa de um `RENEW` até vencer; mantenha as faixas curtas (o loadtest só exercitou 1 s).
+
 A lib não cria filas. Para cada receiver, crie a fila principal, a `failed` e, se usar, a DLQ e as filas de retry.
 
 ### DLQ nativa x orçamento da inbox
@@ -406,8 +455,18 @@ limite nativo no dobro (12). Valores medidos pelo `InboxContract` com a configur
 | ActiveMQ Classic | nenhum com este adapter | — | `broker-delay` com `redelivery: reschedule` (`schedulerSupport` no broker) |
 | Artemis | 10 entregas (`max-delivery-attempts`) | endereço `DLQ` | `broker-delay` com `redelivery: reschedule` |
 | RabbitMQ 4 (quorum) | 21 entregas (`delivery-limit` 20) | descartada, ou DLX | `hold` ou `retry-queues` |
+| Kafka (share groups) | 5 entregas (`group.share.delivery.count.limit`; máximo 25) | **arquivada em silêncio**, sem DLQ nenhuma | `hold` ou `retry-queues` com `relay` (o Kafka nunca usa `broker-delay`) |
 
 Com o Service Bus ou o Artemis em `broker-delay`, suba `MaxDeliveryCount`/`max-delivery-attempts` para 12.
+
+No Kafka, o limite é de arquivamento silencioso, então o adapter o substitui por dead letter: um `nack` numa mensagem
+com `deliveryCount` igual ou maior que o limite do receiver (`options.delivery-count-limit`, padrão 5) vira
+`deadLetter` com o motivo `delivery-count-limit`, em vez de devolver. Isso cobre o `nack(0)` do nível 1 esgotado, o do
+passe de nível 3, o do redrive e o do relay. Os share groups da DLQ e da `failed` não têm sender de DLQ e precisam de
+limite alto: configure o máximo do broker (25), senão os passes que devolvem com `nack(0)` arquivam a mensagem. O
+starter recusa `delivery-count-limit` abaixo de 3, e `messaging.receive.last.delivery` conta as mensagens entregues na
+última entrega. A garantia é de melhor esforço com folga: lease vencido ou shutdown exatamente na última entrega ainda
+arquiva.
 
 ### RabbitMQ com `retry-queues`
 
@@ -528,13 +587,14 @@ Também vale saber: `key-lanes` > 1 com `max-messages-per-poll: 1` não paraleli
 | Redrive (API e Actuator) | Implementado | [0012](docs/adr/0012-redrive.md) |
 | Métricas `inbox_*` e span `inbox.consume` | Implementado | [0007](docs/adr/0007-observabilidade.md) |
 | Configuração em `messaging.receivers` | Implementado | [0008](docs/adr/0008-configuracao-de-brokers-e-consumers.md) |
-| Contrato nos seis brokers (`InboxContract`) | Implementado; pelo starter, só o SQS tem teste ponta a ponta | — |
+| Contrato nos sete brokers (`InboxContract`) | Implementado; pelo starter, só o SQS tem teste ponta a ponta | — |
 | Circuit breaker | **TODO** (F6; desenho em rascunho) | [0010](docs/adr/0010-circuit-breaker.md) |
 | Handler em batch (`BatchResult`, `bisect`) | **TODO** (F6) | [0011](docs/adr/0011-handler-em-batch.md) |
 | Stale check (`aggregateVersion`) | **TODO** (F6) | [0013](docs/adr/0013-stale-check.md) |
 | Expiração por idade (`max-age`) | **TODO** (F6) | [0015](docs/adr/0015-expiracao-por-idade.md) |
 | Release 0.1.0, exemplo outbox → inbox ponta a ponta | **TODO** (F7) | — |
-| Kafka | Fora do escopo | [0001](docs/adr/0001-adapters-messaging-lib-e-spring-kafka.md) |
+| Kafka (share groups) | Implementado, com `DelayRelay` para o retry persistente | [ADR-0012 da messaging-lib](../docs/adr/0012-kafka-share-groups.md), [0018](docs/adr/0018-delay-relay.md) |
+| Virtual threads (`threads: virtual`) | Implementado; medir antes de ligar | [0009](docs/adr/0009-loop-de-polling-sobre-message-receiver.md) |
 
 Os diagramas são gerados com o [archify](https://github.com/tt-a1i/archify) a partir de
 [`docs/diagramas/fonte/`](docs/diagramas/fonte/): edite o JSON e, na raiz do repo, rode

@@ -2,6 +2,7 @@ package com.example.messaging.loadtest;
 
 import com.example.messaging.inbox.DelayedStrategy;
 import com.example.messaging.inbox.Ordering;
+import com.example.messaging.inbox.ThreadKind;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -28,6 +29,11 @@ record LoadProfile(String name, Map<String, String> props) {
 
     static LoadProfile of(String name, Map<String, String> props) {
         return new LoadProfile(name, new TreeMap<>(props));
+    }
+
+    /** {@code consumer.threads}: {@code platform} (padrão) ou {@code virtual}. */
+    ThreadKind threads() {
+        return ThreadKind.valueOf(str("consumer.threads", "platform").toUpperCase());
     }
 
     String broker() {
@@ -77,6 +83,12 @@ record LoadProfile(String name, Map<String, String> props) {
             DelayedStrategy.valueOf(str("consumer.strategy", "AUTO").toUpperCase().replace('-', '_'));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException(name + ": consumer.strategy inválido: " + str("consumer.strategy", ""), e);
+        }
+        try {
+            threads();
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(name + ": consumer.threads inválido: " + str("consumer.threads", "")
+                    + " (platform ou virtual)", e);
         }
         HandlerModel.from(this); // handlerLatency inválida falha aqui, antes de subir o broker
         if (num("orderingKeys", 100) > num("messages", 1000)) {

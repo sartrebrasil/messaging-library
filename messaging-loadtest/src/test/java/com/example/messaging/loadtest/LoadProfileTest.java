@@ -55,7 +55,16 @@ class LoadProfileTest {
         assertTrue(invalid(Map.of("consumer.concurrency", "0")).contains("consumer.concurrency"));
         assertTrue(invalid(Map.of("consumer.ordering", "ALEATORIO")).contains("consumer.ordering"));
         assertTrue(invalid(Map.of("consumer.strategy", "nada")).contains("consumer.strategy"));
+        assertTrue(invalid(Map.of("consumer.threads", "fibras")).contains("consumer.threads"));
         assertTrue(invalid(Map.of("handlerLatency", "banana")).contains("handlerLatency"));
+    }
+
+    @Test
+    void threadsVirtualOuPlatform() {
+        assertDoesNotThrow(() -> LoadProfile.of("p", Map.of("consumer.threads", "virtual")).validate());
+        assertEquals(com.example.messaging.inbox.ThreadKind.VIRTUAL,
+                LoadProfile.of("p", Map.of("consumer.threads", "Virtual")).threads());
+        assertEquals(com.example.messaging.inbox.ThreadKind.PLATFORM, LoadProfile.of("p", Map.of()).threads());
     }
 
     @Test

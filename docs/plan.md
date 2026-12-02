@@ -14,7 +14,7 @@ lib: desde 2026-11-05, o módulo `messaging-inbox` deste repo, que consome pelo
 
 | Tema | Decisão | ADR |
 |---|---|---|
-| Escopo | Só data plane de filas e tópicos de nuvem; sem Kafka, sem criação de recursos | [0001](adr/0001-escopo.md) |
+| Escopo | Só data plane de filas e tópicos de nuvem; Kafka só por share groups (ADR-0012); sem criação de recursos | [0001](adr/0001-escopo.md) |
 | Provedores da v1 | AWS, Azure e GCP, todos com emulador e contrato no CI; OCI depois da v1 | [0001](adr/0001-escopo.md) |
 | Corte da v1 | Core, testkit, adapters, starter, métricas, `traceparent` e health check | este plano |
 | Modelo de API | `MessageSender` e `MessageReceiver` síncronos; receive por pull com o lease do destino; `keepAlive` opt-in; ack no receiver; sem `sendAsync` | [0002](adr/0002-pull-com-lease-sincrono.md) |
@@ -27,6 +27,7 @@ lib: desde 2026-11-05, o módulo `messaging-inbox` deste repo, que consome pelo
 | Coordenadas | `com.example.messaging:messaging-*`, pacote `com.example.messaging`, Java 21, Spring Boot 4.x | este plano |
 | Distribuição | Igual à storage-lib: `mvn install` local; publicação decidida depois | este plano |
 | SDKs | SDK oficial de cada provedor, sem Spring Cloud AWS/Azure/GCP/OCI | [0001](adr/0001-escopo.md) |
+| Kafka | Depois da v1: `messaging-kafka` por share groups (KIP-932, Kafka 4.2+; Confluent ou Apache); lease controlado pela lib, `nack` na última entrega vira dead letter; retry persistente pelo `DelayRelay` da inbox | [0012](adr/0012-kafka-share-groups.md) |
 | ActiveMQ e RabbitMQ | Depois da v1: `messaging-jms` (ActiveMQ Classic e Artemis, por `JmsDialect`) e `messaging-rabbitmq`; lease controlado pela lib | [0009](adr/0009-activemq-e-rabbitmq.md) |
 
 ## API alvo (v1)
@@ -134,6 +135,7 @@ Exceções: `MessagingException` > `DestinationNotFoundException`,
 | F7 | `messaging-jms` para ActiveMQ Classic ([spike](spikes/f7-activemq-classic.md), ADR-0009) | Contrato verde contra `apache/activemq-classic:6.2.0` | Concluída: 26 testes verdes no contrato (2 pulados: destino inexistente, por causa do auto-create; envio sem `orderingKey` aceito) e 3 em `JmsErrorsTest`. Starter com o tipo `activemq-classic`: 4 testes com broker embutido (`vm://`) |
 | F8 | Artemis no `messaging-jms` ([spike](spikes/f8-activemq-artemis.md), ADR-0009) | Contrato verde contra `apache/activemq-artemis:2.40.0` sem auto-create | Concluída: `JmsDialect` com Classic e Artemis. 28 testes verdes no contrato do Artemis (1 pulado: envio sem `orderingKey` aceito), inclusive destino inexistente, `_AMQ_DUPL_ID`, multicast por FQQN e conexão com janela recusada. Starter com o tipo `artemis`: 2 testes com container |
 | F9 | `messaging-rabbitmq` ([spike](spikes/f9-rabbitmq.md), ADR-0009) | Contrato verde contra `rabbitmq:4.1-management-alpine` | Concluída: receiver por `basicGet` (pull, sem consumer). 24 testes verdes no contrato (4 pulados: `nack` com atraso e ordem), inclusive destino inexistente; fanout e classic queue em testes próprios. Starter com o tipo `rabbitmq`: 3 testes com container |
+| F10 | `messaging-kafka` por share groups ([spike](spikes/f10-kafka-share-groups.md), ADR-0012) | Contratos do core e da inbox verdes contra `apache/kafka:4.3.1` | Concluída: receiver com buffer (o `RENEW` só devolve o record no `poll` seguinte). Core: 30 testes, 5 pulados (ordem e atraso no `nack`, por capability); inbox: 15 testes, 2 pulados (`broker-delay` e o limite nativo de entregas, que o adapter troca por dead letter). `DelayRelay` na inbox (ADR-0018) e `threads` virtual ou platform por consumer. Starter com o tipo `kafka` |
 | F10 | Starter com clientes nativos da aplicação ([plano](superpowers/plans/2026-11-15-clientes-nativos-da-aplicacao.md), ADR-0011) | Starter sem criar `SqsClient`, `SnsClient`, `ServiceBusClientBuilder`, canal do GCP nem `ConnectionFactory` | Concluída: bean por tipo (`@Primary` com vários), um provider por tipo de cliente, YAML do provider só com `type` (e `project` no GCP), chaves de conexão removidas falham com mensagem de migração. 173 testes no starter, com Docker. Pendências no ADR-0011 |
 
 Depois da v1, sem data: `messaging-oci` (Queue; mocks e contrato manual em fila

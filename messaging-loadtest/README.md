@@ -4,7 +4,7 @@ Teste de carga do `InboxConsumer` (`messaging-inbox`) sobre brokers reais. Produ
 
 ## Como rodar
 
-Precisa de Docker para `rabbit`, `sqs` (LocalStack) e `jms-classic`. O `-Dtest=none` evita que o `-am` rode os testes dos módulos de que este depende.
+Precisa de Docker para `rabbit`, `sqs` (LocalStack), `jms-classic` e `kafka` (`apache/kafka:4.3.1`). O `-Dtest=none` evita que o `-am` rode os testes dos módulos de que este depende.
 
 ```
 mvn -pl messaging-loadtest -am verify -Ploadtest -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
@@ -20,7 +20,7 @@ Um profile é um `.properties` em `src/test/resources/profiles/`; o nome do arqu
 
 | Chave | Padrão | O que faz |
 |---|---|---|
-| `broker` | `inmemory` | `inmemory`, `rabbit`, `sqs`, `jms-classic` |
+| `broker` | `inmemory` | `inmemory`, `rabbit`, `sqs`, `jms-classic`, `kafka` |
 | `messages` | 1000 | total de mensagens |
 | `producers` | 2 | threads produtoras |
 | `orderingKeys` | 100 | chaves de ordenação (uma chave = uma tarefa, em ordem) |
@@ -31,6 +31,7 @@ Um profile é um `.properties` em `src/test/resources/profiles/`; o nome do arqu
 | `consumer.concurrency` | 1 | workers |
 | `consumer.maxMessagesPerPoll` | 1 | mensagens por `receive` |
 | `consumer.keyLanes` | 1 | lanes por chave |
+| `consumer.threads` | `platform` | `platform` ou `virtual` (workers e lanes) |
 | `consumer.pollWaitMs` | 1000 | espera do `receive` |
 | `consumer.ordering` | `RELAXED` | `STRICT` ou `RELAXED` |
 | `consumer.strategy` | `AUTO` | `AUTO`, `BROKER_DELAY`, `RETRY_QUEUES`, `HOLD` |
@@ -62,6 +63,15 @@ Um profile é um `.properties` em `src/test/resources/profiles/`; o nome do arqu
 - **RabbitMQ com `retry-queues`:** o `AUTO` escolhe `retry-queues` e a lib não confere se a fila de retry devolve ao `main`. A fixture a declara com TTL de 1 s e dead-letter de volta ao `main`; quem usar esse modo precisa configurar o mesmo, senão a mensagem fica parada na banda.
 - **Retry atrasado:** o handler tem 1 retry imediato; para exercitar o nível atrasado, `transientFailAttempts` precisa ser 2 ou mais (os profiles `-real` usam 2).
 
+## Virtual threads
+
+Cada broker tem um profile `<broker>-virtual` (cópia do `-real` com `consumer.threads=virtual`); o do Kafka é `kafka` e
+`kafka-virtual`. O failsafe roda com `-Djdk.tracePinnedThreads=short`: cada pinning de uma virtual thread aparece no
+log como `Thread[#...,ForkJoinPool-...] reason:MONITOR` e deve ser contado ao comparar com o profile de plataforma. O
+relay e a passada do nível 3 ficam em threads de plataforma e fora da medição.
+
 ## Somando um broker
 
 Implemente `BrokerFixture` (cria as filas `<nome>-main|failed|dlq|retry` e devolve `Endpoints`) e registre em `BrokerFixture.create`. Falta por enquanto: ActiveMQ Artemis, Azure Service Bus, Pub/Sub.
+
+A fixture do Kafka sobe um broker KRaft de nó único com share groups (`share.version=1` pelo `Admin`), tópicos de 3 partições e a faixa de retry com um `DelayRelay` (o Kafka não tem TTL). Os grupos de `failed`, `dlq` e `retry` ficam com o limite de entregas no máximo (25); o principal, com o padrão (5).

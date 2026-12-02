@@ -41,6 +41,11 @@
     </dependency>
     <dependency>
       <groupId>com.example.messaging</groupId>
+      <artifactId>messaging-kafka</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.example.messaging</groupId>
       <artifactId>messaging-jms</artifactId>
       <version>${project.version}</version>
     </dependency>
@@ -72,6 +77,8 @@
         <version>3.5.3</version>
         <configuration>
           <skipITs>${skipITs}</skipITs>
+          <!-- pinning das virtual threads no Java 21: as linhas "Thread[...] ... <== monitors" entram no log -->
+          <argLine>-Djdk.tracePinnedThreads=short</argLine>
           <systemPropertyVariables>
             <loadtest.profiles>${loadtest.profiles}</loadtest.profiles>
             <loadtest.profilesDir>${loadtest.profilesDir}</loadtest.profilesDir>

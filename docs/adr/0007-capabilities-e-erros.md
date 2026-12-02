@@ -75,3 +75,25 @@ MessagingException (unchecked; retryable(): boolean; provider(): String)
 - O contrato do testkit pula casos conforme as capabilities, então cada adapter
   testa exatamente o que promete.
 - Adicionar capability é mudança compatível; remover é breaking change.
+
+## Kafka (share groups)
+
+Completa as tabelas acima para o `messaging-kafka` (ADR-0012):
+
+| Campo | Kafka |
+|---|---|
+| `maxMessageBytes` | Configurado no sender (padrão 1 MiB; alinhe a `max.request.size` e `message.max.bytes`) |
+| `maxBatchSize` | 500 no receiver (`max.poll.records`), 1 no sender |
+| `delayedRedelivery`, `maxRedeliveryDelay` | Não, zero: `nack` é `RELEASE` imediato |
+| `nativeDeadLetter` | Não: cópia para o sender de DLQ + `ACCEPT` |
+| `orderedDelivery` | Não: share groups não ordenam |
+| `publisherDeduplication` | Não |
+| `reportsLeaseExpired` | Sim: `InvalidRecordStateException` por partição no `commitSync` |
+
+| Exceção da lib | Kafka |
+|---|---|
+| `LeaseExpiredException` | `InvalidRecordStateException`; consumer fechado; lease vencido localmente |
+| `DestinationNotFoundException` | `UnknownTopicOrPartitionException`; `TimeoutException` "not present in metadata" |
+| `AccessDeniedException` | `TopicAuthorizationException`, `GroupAuthorizationException` |
+| `ThrottledException` | `ThrottlingQuotaExceededException` |
+| `MessageTooLargeException` | Validação antes do envio; `RecordTooLargeException` |
