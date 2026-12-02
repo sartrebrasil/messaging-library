@@ -1,0 +1,23 @@
+# Spike F10: Kafka por share groups (KIP-932)
+
+- Data: 2026-12-02
+- Broker: `apache/kafka:4.3.1` (KRaft, nó único); cliente `org.apache.kafka:kafka-clients` 4.3.1
+- Origem: [spec](../superpowers/specs/2026-12-02-messaging-kafka-share-groups-design.md), Task 1 do plano
+- Código: `ShareGroupSpikeTest` (desabilitado; reative para reproduzir)
+
+| Pergunta | Resultado | Como |
+|---|---|---|
+| Habilitar share groups no container | `share.version=1` pelo `Admin.updateFeatures` (o `kafka-features.sh` dentro do container não alcança o listener anunciado). O broker precisa de um listener interno (`PLAINTEXT://localhost:9092`) além do listener do host: o `Persister` do share coordinator conecta no listener anunciado. `group.share.min.record.lock.duration.ms` padrão é 15000; para lock de 2 s nos testes, baixar o mínimo (`KAFKA_GROUP_SHARE_MIN_RECORD_LOCK_DURATION_MS=1000`). A config de grupo é `share.record.lock.duration.ms` (sem `group.` no prefixo) e `share.auto.offset.reset=earliest` | `KafkaBroker` |
+| (3) `deliveryCount` começa em 1? | Sim. Vale 2 depois de um `RELEASE`. `ConsumerRecord.deliveryCount()` é `Optional<Short>` | `firstDeliveryCountIsOne` |
+| Lock duration | `ShareConsumer.acquisitionLockTimeoutMs()` expõe a duração do lock do grupo (`Optional<Integer>`, 2000 no teste). O receiver pode usá-la em vez de depender só da property | idem |
+| (1) Ack depois do lock vencido | **Não passa em silêncio.** `acknowledge()` não lança; o `commitSync()` devolve `Map<TopicIdPartition, Optional<KafkaException>>` com `InvalidRecordStateException` ("The acknowledgement of delivery could not be completed") para a partição | `ackAfterLockExpiredReturnsError` |
+| (2) `RENEW` em modo explícito | **Estende o lock** (5 renovações em 6 s com lock de 2 s: nenhuma reentrega para outro consumer; `commitSync` sem erro). **Mas** depois do `commitSync` do `RENEW` o record fica não-confirmável: `acknowledge(record, X)` lança `IllegalStateException("The record cannot be acknowledged.")` até que um `poll()` devolva o record de novo (mesmo offset, mesmo `deliveryCount`). Só então ele pode receber `ACCEPT`/`RELEASE`/novo `RENEW` | `renewExtendsLock`, `acceptRightAfterRenewWithoutPoll` |
+| (5) `poll` com records sem ack, modo explícito | **Lança `IllegalStateException("All records must be acknowledged in explicit acknowledgement mode.")`**, também quando só parte dos records do poll anterior tem ack. Um `RENEW` conta como ack para o `poll` (o `poll` seguinte devolve os renovados) | `pollWithUnackedRecordsInExplicitMode`, `acceptRightAfterRenewWithoutPoll` |
+| (6) Locks por partição com `RENEW` | **Inconclusivo.** Como o `RENEW` devolve o record no `poll`, a contagem do teste (22988 "adquiridos" de 2500 produzidos) é de reentregas dos renovados, não de locks distintos. Não foi medido o limite `group.share.partition.max.record.locks` | `renewHoldsManyLocks` |
+
+## Impacto no design
+
+- Ack de lock vencido e `deliveryCount` batem com o spec: `LeaseExpiredException` a partir do `InvalidRecordStateException` do `commitSync`, `reportsLeaseExpiredOnAck = true`.
+- **`RENEW` atravessa o `poll`.** O `keepAlive` do `Worker` roda enquanto a thread do worker está dentro do `handleAll` (nenhum `receive` acontece até o `ackAll`). Um `RENEW` mid-processamento deixa o record não-confirmável até o próximo `poll`, e o `ackAll` do fim do lote falharia com `IllegalStateException`.
+- **`poll` exige todos os records do poll anterior confirmados.** Um receiver thread-safe precisaria, em `extendLease`, fazer sob o lock: `RENEW` de todos os pendentes + `commitSync` + `poll(0)` para re-expor os renovados, guardando em buffer interno os records novos que o `poll` trouxer (e filtrando os renovados do próximo `receive`). É viável, mas muda o desenho (buffer interno, estado por record, `receive` que não é só `poll`) e não é o "piggyback" do spec.
+- Registrado como gate da Task 1, Step 4 (condições 2 e 5): decisão do usuário antes da Task 4.

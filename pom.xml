@@ -19,6 +19,7 @@
     <module>messaging-gcp</module>
     <module>messaging-jms</module>
     <module>messaging-rabbitmq</module>
+    <module>messaging-kafka</module>
     <module>messaging-spring-boot-starter</module>
     <module>messaging-inbox</module>
     <module>messaging-loadtest</module>
@@ -37,6 +38,7 @@
     <activemq.version>6.2.5</activemq.version>
     <artemis.version>2.40.0</artemis.version>
     <amqp-client.version>5.35.0</amqp-client.version>
+    <kafka-clients.version>4.3.1</kafka-clients.version>
     <idempotency.version>0.1.0-SNAPSHOT</idempotency.version>
   </properties>
 
@@ -122,6 +124,11 @@
         <groupId>com.rabbitmq</groupId>
         <artifactId>amqp-client</artifactId>
         <version>${amqp-client.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.kafka</groupId>
+        <artifactId>kafka-clients</artifactId>
+        <version>${kafka-clients.version}</version>
       </dependency>
       <dependency>
         <groupId>com.microsoft.sqlserver</groupId>

@@ -50,6 +50,11 @@
       </dependency>
       <dependency>
         <groupId>com.example.messaging</groupId>
+        <artifactId>messaging-kafka</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.example.messaging</groupId>
         <artifactId>messaging-spring-boot-starter</artifactId>
         <version>${project.version}</version>
       </dependency>
