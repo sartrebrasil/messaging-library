@@ -167,6 +167,11 @@ public final class InboxConsumer {
         }
     }
 
+    /** The state of each relay of this consumer (empty without {@code relay: true} bands). */
+    public synchronized List<RelayStatus> relays() {
+        return relays.stream().map(DelayRelay::status).toList();
+    }
+
     /** Idempotent; safe before {@link #start()}. */
     public void stop() {
         synchronized (this) {

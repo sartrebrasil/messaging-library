@@ -75,7 +75,7 @@ public final class KafkaProviderConnection implements ProviderConnection {
                 destination.deliveryCountLimit() != null ? destination.deliveryCountLimit()
                         : KafkaShareMessageReceiver.DEFAULT_DELIVERY_COUNT_LIMIT,
                 deadLetterSender);
-        return admin != null ? receiver.withAdmin(admin) : receiver;
+        return admin != null ? receiver.withAdmin(admin, group) : receiver;
     }
 
     @Override

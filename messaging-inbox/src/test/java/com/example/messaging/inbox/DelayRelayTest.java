@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -185,6 +186,74 @@ class DelayRelayTest {
     }
 
     @Test
+    void anExceptionInTheLoopDoesNotKillTheRelay() throws Exception {
+        AtomicInteger failures = new AtomicInteger(1);
+        messaging.queueSender("wait").send(OutgoingMessage.ofText("x"));
+        // a faixa tem atraso: o keepAlive falha na 1ª mensagem, e o relay reabre o receiver e encaminha na volta
+        relay(Duration.ofMillis(300), new RetryQueue.Relay(() -> new CountingReceiver(messaging.receiver("wait"), failures),
+                messaging.queueSender("main")), Clock.systemUTC());
+
+        assertEquals("x", awaitMain(Duration.ofSeconds(10)).bodyAsString());
+        assertTrue(relay.status().running());
+        assertEquals(1, relay.status().failures());
+    }
+
+    @Test
+    void aSourceThatFailsToOpenIsRetriedWithBackoff() throws Exception {
+        AtomicInteger opens = new AtomicInteger();
+        messaging.queueSender("wait").send(OutgoingMessage.ofText("x"));
+        relay(Duration.ofMillis(50), new RetryQueue.Relay(() -> {
+            if (opens.getAndIncrement() < 2) {
+                throw new IllegalStateException("consumer não abriu");
+            }
+            return messaging.receiver("wait");
+        }, messaging.queueSender("main")), Clock.systemUTC());
+
+        assertEquals("x", awaitMain(Duration.ofSeconds(15)).bodyAsString());
+        assertEquals(3, opens.get());
+        assertFalse(relay.status().failing(), "voltou a funcionar: o estado sai de falhando");
+    }
+
+    @Test
+    void forwardedCopyKeepsTheOriginalMessageIdAsDeduplicationId() {
+        List<OutgoingMessage> sent = new java.util.concurrent.CopyOnWriteArrayList<>();
+        MessageSender recording = new MessageSender() {
+            @Override
+            public SendResult send(OutgoingMessage message) {
+                sent.add(message);
+                return new SendResult("x");
+            }
+
+            @Override
+            public BatchSendResult sendAll(List<OutgoingMessage> messages) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void checkAccess() {
+            }
+
+            @Override
+            public Capabilities capabilities() {
+                return messaging.queueSender("main").capabilities();
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        String original = messaging.queueSender("wait").send(OutgoingMessage.ofText("x")).messageId();
+        relay(Duration.ofMillis(50), new RetryQueue.Relay(() -> messaging.receiver("wait"), recording), Clock.systemUTC());
+
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (sent.isEmpty() && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        // a cópia cai em outro offset (Kafka): sem o id original a idempotência sem envelope não a reconhece
+        assertEquals(original, sent.getFirst().deduplicationId());
+    }
+
+    @Test
     void stopReleasesHeldMessages() throws Exception {
         messaging.queueSender("wait").send(OutgoingMessage.ofText("x"));
         relay(Duration.ofMinutes(10), wiring(), Clock.systemUTC());
@@ -209,9 +278,16 @@ class DelayRelayTest {
     private static final class CountingReceiver implements MessageReceiver {
         final MessageReceiver delegate;
         final AtomicInteger keepAlives = new AtomicInteger();
+        /** Quantas das próximas chamadas de {@code keepAlive} lançam. */
+        final AtomicInteger failKeepAlives;
 
         CountingReceiver(MessageReceiver delegate) {
+            this(delegate, new AtomicInteger());
+        }
+
+        CountingReceiver(MessageReceiver delegate, AtomicInteger failKeepAlives) {
             this.delegate = delegate;
+            this.failKeepAlives = failKeepAlives;
         }
 
         @Override
@@ -237,6 +313,9 @@ class DelayRelayTest {
         @Override
         public com.example.messaging.KeepAlive keepAlive(ReceivedMessage message, Duration maxTotal) {
             keepAlives.incrementAndGet();
+            if (failKeepAlives.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                throw new IllegalStateException("keepAlive falhou");
+            }
             return delegate.keepAlive(message, maxTotal);
         }
 

@@ -56,6 +56,7 @@ class InboxAutoConfigurationTest {
     InboxAutoConfigurationTest() {
         HANDLED.clear();
         Broker.REQUESTED.clear();
+        Broker.NO_DELAY.set(false);
     }
 
     @Test
@@ -160,6 +161,7 @@ class InboxAutoConfigurationTest {
 
     @Test
     void relayQueueStartsRelayWithDefaultSource() {
+        Broker.NO_DELAY.set(true);
         runner.withUserConfiguration(Functional.class).withPropertyValues(
                         C + "retry.delayed.strategy=retry-queues",
                         C + "retry.delayed.queues[0].delay=1s", C + "retry.delayed.queues[0].destination=q-fast",
@@ -170,6 +172,16 @@ class InboxAutoConfigurationTest {
                     await(() -> Broker.REQUESTED.contains("receiver billing-orders.retry.0.relay group=billing-orders.retry.1s"));
                     assertThat(Broker.REQUESTED).contains("sender billing-orders.retry.0", "sender billing-orders.retry.0.target");
                 });
+    }
+
+    @Test
+    void relayOnABrokerThatDelaysNativelyFailsStartup() {
+        runner.withUserConfiguration(Functional.class).withPropertyValues(
+                        C + "retry.delayed.strategy=retry-queues",
+                        C + "retry.delayed.queues[0].delay=1s", C + "retry.delayed.queues[0].destination=q-fast",
+                        C + "retry.delayed.queues[0].relay=true")
+                .run(context -> assertThat(context).hasFailed().getFailure()
+                        .hasStackTraceContaining("relay: true is for brokers without delayed redelivery"));
     }
 
     @Test
@@ -380,10 +392,68 @@ class InboxAutoConfigurationTest {
     }
 
     @Configuration(proxyBeanMethods = false)
+    /** An InMemory receiver that reports no delayed redelivery. */
+    static final class NoDelayReceiver implements MessageReceiver {
+        private final MessageReceiver delegate;
+
+        NoDelayReceiver(MessageReceiver delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public List<com.example.messaging.ReceivedMessage> receive(int max, Duration wait) {
+            return delegate.receive(max, wait);
+        }
+
+        @Override
+        public void ack(com.example.messaging.ReceivedMessage message) {
+            delegate.ack(message);
+        }
+
+        @Override
+        public void nack(com.example.messaging.ReceivedMessage message, Duration after) {
+            delegate.nack(message, after);
+        }
+
+        @Override
+        public void extendLease(com.example.messaging.ReceivedMessage message, Duration lease) {
+            delegate.extendLease(message, lease);
+        }
+
+        @Override
+        public com.example.messaging.KeepAlive keepAlive(com.example.messaging.ReceivedMessage message, Duration max) {
+            return delegate.keepAlive(message, max);
+        }
+
+        @Override
+        public void deadLetter(com.example.messaging.ReceivedMessage message, String reason) {
+            delegate.deadLetter(message, reason);
+        }
+
+        @Override
+        public void checkAccess() {
+            delegate.checkAccess();
+        }
+
+        @Override
+        public com.example.messaging.Capabilities capabilities() {
+            com.example.messaging.Capabilities c = delegate.capabilities();
+            return new com.example.messaging.Capabilities(c.maxMessageBytes(), c.maxBatchSize(), false, Duration.ZERO,
+                    c.nativeDeadLetter(), c.orderedDelivery(), c.publisherDeduplication(), c.reportsLeaseExpiredOnAck());
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+    }
+
     static class Broker {
 
         /** What the inbox asked for: {@code receiver <name>} or {@code sender <name>}. */
         static final List<String> REQUESTED = new CopyOnWriteArrayList<>();
+        /** Receivers that report no delayed redelivery, like Kafka. */
+        static final java.util.concurrent.atomic.AtomicBoolean NO_DELAY = new java.util.concurrent.atomic.AtomicBoolean();
 
         static InMemoryMessaging messaging() {
             InMemoryMessaging messaging = new InMemoryMessaging();
@@ -406,7 +476,8 @@ class InboxAutoConfigurationTest {
                                                 MessageSender deadLetter) {
                     REQUESTED.add("receiver " + name + (endpoint.subscription() == null ? ""
                             : " group=" + endpoint.subscription()));
-                    return messaging.receiver(endpoint.destination());
+                    MessageReceiver receiver = messaging.receiver(endpoint.destination());
+                    return NO_DELAY.get() ? new NoDelayReceiver(receiver) : receiver;
                 }
 
                 @Override

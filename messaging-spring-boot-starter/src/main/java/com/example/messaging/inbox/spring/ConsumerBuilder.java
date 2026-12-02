@@ -91,6 +91,13 @@ final class ConsumerBuilder {
                                 MessageSender deadLetter) {
         String prefix = InboxConfig.RECEIVERS + c.name();
         Capabilities caps = probe.capabilities();
+        for (int i = 0; i < c.queues().size(); i++) {
+            if (c.queues().get(i).relay() && caps.delayedRedelivery()) {
+                throw new IllegalStateException(prefix + ".retry.delayed.queues[" + i + "].relay: true is for brokers "
+                        + "without delayed redelivery (Kafka); this receiver delays natively, use strategy broker-delay "
+                        + "or auto, or drop relay");
+            }
+        }
         BackoffSpec delayed = c.delayed();
         if (!c.delayedMaxSet() && caps.delayedRedelivery()
                 && (c.strategy() == DelayedStrategy.AUTO || c.strategy() == DelayedStrategy.BROKER_DELAY)

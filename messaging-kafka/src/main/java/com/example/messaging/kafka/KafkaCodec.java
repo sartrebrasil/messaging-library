@@ -20,8 +20,9 @@ import java.util.OptionalInt;
 /**
  * Mensagem no formato de um record Kafka: corpo binário nativo, atributos, {@code contentType} e
  * {@code traceparent} como headers (sem empacotar), {@code orderingKey} como key. O Kafka não tem id de
- * mensagem: o {@code messageId} é {@code topic-partition-offset}, estável entre entregas. O
- * {@code deduplicationId} não tem onde ir e não é gravado.
+ * mensagem: o {@code messageId} é {@code topic-partition-offset}, estável entre entregas, a menos que o record leve
+ * um {@code deduplicationId} (header reservado): aí o {@code messageId} é ele. As cópias da inbox (retry, relay) levam o
+ * id original assim, e a idempotência sem envelope as reconhece.
  */
 final class KafkaCodec {
 
@@ -37,6 +38,10 @@ final class KafkaCodec {
         }
         if (message.traceparent() != null) {
             add(record, ReservedAttributes.TRACEPARENT, message.traceparent());
+        }
+        if (message.deduplicationId() != null) {
+            // o Kafka não tem campo para ele: vai como header e volta como messageId (como o message-id do Rabbit)
+            add(record, ReservedAttributes.DEDUPLICATION_ID, message.deduplicationId());
         }
         if (message.deadLetter() != null) {
             add(record, ReservedAttributes.DEAD_LETTER, message.deadLetter().toAttributeValue());
@@ -57,7 +62,10 @@ final class KafkaCodec {
                 ? OptionalInt.of(record.deliveryCount().get()) : OptionalInt.empty();
         Instant enqueuedAt = record.timestamp() == ConsumerRecord.NO_TIMESTAMP ? null : Instant.ofEpochMilli(record.timestamp());
         String orderingKey = record.key() == null ? null : new String(record.key(), StandardCharsets.UTF_8);
-        return new ReceivedMessage(messageId(record.topic(), record.partition(), record.offset()), record.value(),
+        String dedup = headers.get(ReservedAttributes.DEDUPLICATION_ID);
+        // uma cópia (retry, relay) cai em outro offset: o id original que ela leva mantém a idempotência sem envelope
+        String id = dedup != null ? dedup : messageId(record.topic(), record.partition(), record.offset());
+        return new ReceivedMessage(id, record.value(),
                 AttributeCodec.fromNativeLenient(headers), headers.get(ReservedAttributes.CONTENT_TYPE), orderingKey,
                 deliveryCount, enqueuedAt, receivedAt, receivedAt.plus(lock), headers.get(ReservedAttributes.TRACEPARENT),
                 deadLetter == null ? null : DeadLetterInfo.fromAttributeValue(deadLetter), handle);

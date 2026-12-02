@@ -421,7 +421,8 @@ SecurityFilterChain actuator(HttpSecurity http) throws Exception {
   `faturamento.retry.30s`), espera até `enqueuedAt + atraso` segurando o lease com `keepAlive` e copia a mensagem para o
   tópico principal. Mensagem já vencida (depois de uma queda) vai na hora. Falha no envio devolve a mensagem à faixa; no
   shutdown, o relay devolve o que segura. Depois de uma falha no envio, espera 1 s antes de tentar de novo. O grupo da faixa precisa do limite de entregas no máximo (25): o relay
-  devolve com `nack(0)`.
+  devolve com `nack(0)`. `relay: true` exige `dead-letter` no receiver (o startup falha sem ele) e um broker sem
+  atraso nativo; o estado do relay aparece no health `inboxRelays` (DOWN se falhando) e no gauge `inbox.relay.failing`.
 
   ```yaml
   messaging.receivers.faturamento:

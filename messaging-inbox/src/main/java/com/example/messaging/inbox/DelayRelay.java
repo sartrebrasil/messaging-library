@@ -26,6 +26,7 @@ final class DelayRelay {
 
     private static final System.Logger LOG = System.getLogger(DelayRelay.class.getName());
     private static final Duration RECEIVE_FAILURE_WAIT = Duration.ofSeconds(1);
+    private static final Duration MAX_REOPEN_WAIT = Duration.ofSeconds(30);
     /** Margin over {@code delay + pollWait} for the lease to outlive the longest wait. */
     private static final Duration HOLD_SLACK = Duration.ofSeconds(30);
 
@@ -37,6 +38,8 @@ final class DelayRelay {
     private final Clock clock;
     private final StopSignal stop = new StopSignal();
     private Thread thread;
+    private volatile boolean failing;
+    private final java.util.concurrent.atomic.AtomicLong failures = new java.util.concurrent.atomic.AtomicLong();
 
     DelayRelay(String consumer, Duration delay, RetryQueue.Relay relay, Duration pollWait, int maxPerPoll, Clock clock) {
         this.consumer = Objects.requireNonNull(consumer, "consumer");
@@ -95,28 +98,57 @@ final class DelayRelay {
         }
     }
 
+    /** Whether the relay thread is alive and whether its last cycle failed; for health and metrics. */
+    RelayStatus status() {
+        Thread running;
+        synchronized (this) {
+            running = thread;
+        }
+        return new RelayStatus(delay, running != null && running.isAlive() && !stop.stopping(), failing, failures.get());
+    }
+
+    /**
+     * Survives anything a cycle throws (a source that does not open, a {@code keepAlive} that fails, a broker error):
+     * the failure is logged and counted, the receiver is closed and opened again after a growing wait. A relay that
+     * died silently would leave the messages parked on its band while the inbox kept confirming the main destination.
+     */
     private void run() {
-        MessageReceiver receiver = relay.source().get();
+        long wait = RECEIVE_FAILURE_WAIT.toMillis();
         try {
             while (!stop.stopping()) {
-                List<ReceivedMessage> messages;
+                MessageReceiver receiver = null;
                 try {
-                    messages = receiver.receive(maxPerPoll, pollWait);
+                    receiver = relay.source().get();
+                    while (!stop.stopping()) {
+                        List<ReceivedMessage> messages = receiver.receive(maxPerPoll, pollWait);
+                        failing = false;
+                        wait = RECEIVE_FAILURE_WAIT.toMillis();
+                        forward(receiver, messages);
+                    }
                 } catch (RuntimeException e) {
                     if (stop.stopping()) {
                         return;
                     }
-                    LOG.log(System.Logger.Level.WARNING, "Consumer " + consumer + ": relay " + delay
-                            + " receive failed, retrying in " + RECEIVE_FAILURE_WAIT, e);
-                    stop.sleep(RECEIVE_FAILURE_WAIT);
-                    continue;
+                    failing = true;
+                    failures.incrementAndGet();
+                    LOG.log(System.Logger.Level.ERROR, "Consumer " + consumer + ": relay " + delay
+                            + " cycle failed, reopening in " + Duration.ofMillis(wait), e);
+                } finally {
+                    if (receiver != null) {
+                        try {
+                            receiver.close();
+                        } catch (RuntimeException ignored) {
+                            // a receiver that fails to close is dropped
+                        }
+                    }
                 }
-                forward(receiver, messages);
+                if (!stop.stopping()) {
+                    stop.sleep(Duration.ofMillis(wait));
+                    wait = Math.min(wait * 2, MAX_REOPEN_WAIT.toMillis());
+                }
             }
         } catch (InterruptedException e) {
             // stop during a backoff
-        } finally {
-            receiver.close();
         }
     }
 
@@ -135,7 +167,9 @@ final class DelayRelay {
                     continue;
                 }
                 try {
-                    relay.target().send(OutgoingMessage.copyOf(message));
+                    // the copy lands on another offset/id: the original id travels as deduplicationId so the inbox idempotency still
+                    // recognizes it without an envelope (the adapters keep it as the message id, as Rabbit does)
+                    relay.target().send(OutgoingMessage.copyOf(message).withDeduplicationId(Copies.deduplicationId(message.messageId())));
                 } catch (RuntimeException e) {
                     LOG.log(System.Logger.Level.WARNING, "Consumer " + consumer + ": relay " + delay + " could not "
                             + "forward " + message.messageId() + "; it returns to the band", e);

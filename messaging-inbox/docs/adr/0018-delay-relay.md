@@ -43,6 +43,21 @@ o destino principal. Sem `relay`, nada muda (o Rabbit segue com TTL).
   dead letter) cobre a última. Sem `dead-letter`, o broker arquiva em silêncio
   na última entrega.
 - O relay não toca no handler do usuário.
+- **O laço sobrevive a qualquer falha.** Uma exceção do ciclo (o source não
+  abre, o `keepAlive` falha, erro do broker) é registrada e contada, o receiver
+  é fechado e reaberto com espera crescente (1 s até 30 s). Um relay que morresse
+  em silêncio deixaria as mensagens paradas na faixa enquanto a principal segue
+  confirmando. O estado (`RelayStatus`: vivo, falhando, falhas) vai para o
+  health `inboxRelays` (DOWN com falha ou thread ausente) e para o gauge
+  `inbox.relay.failing`.
+- **Id estável entre cópias.** A cópia do relay leva o `messageId` original como
+  `deduplicationId`, e o Kafka o grava num header reservado e o devolve como
+  `messageId` na leitura (como o Rabbit faz com o `message-id`). Assim a
+  idempotência sem envelope reconhece a duplicata de um encaminhamento repetido,
+  mesmo com a cópia em outro offset.
+- **Validação no startup.** `relay: true` exige `dead-letter` no receiver (a
+  mensagem que não volta a tempo vai para ela, nunca se perde) e um broker sem
+  atraso nativo no `nack`.
 
 ## Consequências
 

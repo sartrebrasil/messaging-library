@@ -19,6 +19,37 @@ final class MicrometerSupport {
     private MicrometerSupport() {
     }
 
+    /**
+     * {@code inbox.relay.failing} (1 failing, 0 healthy, NaN not running) for each {@code relay: true} band of
+     * {@code c}: the band, not the consumer, is what stops draining when a relay dies (ADR-0018).
+     */
+    static void relayGauges(InboxConfig.Consumer c, ListableBeanFactory beans,
+                            Supplier<java.util.List<com.example.messaging.inbox.RelayStatus>> statuses) {
+        MeterRegistry meters = beans.getBeanProvider(MeterRegistry.class).getIfAvailable();
+        if (meters == null) {
+            return;
+        }
+        int index = 0;
+        for (InboxConfig.QueueBand band : c.queues()) {
+            if (!band.relay()) {
+                continue;
+            }
+            int position = index++;
+            Gauge.builder("inbox.relay.failing", statuses, s -> {
+                        java.util.List<com.example.messaging.inbox.RelayStatus> all = s.get();
+                        if (all == null || position >= all.size() || !all.get(position).running()) {
+                            return Double.NaN;
+                        }
+                        return all.get(position).failing() ? 1.0 : 0.0;
+                    })
+                    .strongReference(true)
+                    .description("1 while the delay relay of the band is failing and reopening its receiver")
+                    .tag("consumer", c.name())
+                    .tag("delay", band.delay().toString())
+                    .register(meters);
+        }
+    }
+
     static ConsumerObserver observer(InboxConfig.Consumer c, ListableBeanFactory beans, Clock clock,
                                      Supplier<Instant> lastReceive) {
         MeterRegistry meters = beans.getBeanProvider(MeterRegistry.class).getIfAvailable();

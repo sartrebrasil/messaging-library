@@ -90,7 +90,7 @@ class InboxConfigTest {
 
     @Test
     void relayBandGetsTheDefaultSourceAndOtherBandsNone() {
-        var consumer = single(kv(C + "destination", "orders", C + "failed", "f",
+        var consumer = single(kv(C + "destination", "orders", C + "failed", "f", C + "dead-letter", "dlq",
                 C + "retry.delayed.strategy", "retry-queues",
                 C + "retry.delayed.queues[0].delay", "30s", C + "retry.delayed.queues[0].destination", "orders-30s",
                 C + "retry.delayed.queues[0].relay", "true",
@@ -103,6 +103,15 @@ class InboxConfigTest {
         assertThat(consumer.queues().get(1).source()).isEqualTo("grupo-5m");
         assertThat(consumer.queues().get(2).relay()).isFalse();
         assertThat(consumer.queues().get(2).source()).isNull();
+    }
+
+    @Test
+    void relayWithoutADeadLetterIsAProblem() {
+        assertThatThrownBy(() -> resolve(Map.of(C + "destination", "orders", C + "failed", "f",
+                C + "retry.delayed.strategy", "retry-queues",
+                C + "retry.delayed.queues[0].delay", "30s", C + "retry.delayed.queues[0].destination", "orders-30s",
+                C + "retry.delayed.queues[0].relay", "true")))
+                .hasMessageContaining("queues[0].relay: true needs dead-letter");
     }
 
     @Test

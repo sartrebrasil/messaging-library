@@ -107,6 +107,12 @@ final class InboxConfig {
                     problems.add(prefix + ".retry.delayed.queues[" + i + "] needs delay and destination");
                 } else {
                     boolean relay = Boolean.TRUE.equals(q.getRelay());
+                    if (relay && c.getDeadLetter() == null) {
+                        // the relay's receiver dead-letters a message on its last delivery; without a DLQ the broker
+                        // would archive it silently (ADR-0012, ADR-0018)
+                        problems.add(prefix + ".retry.delayed.queues[" + i + "].relay: true needs dead-letter: a "
+                                + "message the relay cannot return in time is dead-lettered, never lost");
+                    }
                     if (!relay && q.getSource() != null) {
                         problems.add(prefix + ".retry.delayed.queues[" + i + "].source only applies with relay: true");
                     }

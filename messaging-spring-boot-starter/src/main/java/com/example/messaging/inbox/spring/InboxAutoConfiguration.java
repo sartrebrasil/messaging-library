@@ -84,7 +84,10 @@ public class InboxAutoConfiguration {
         Clock clock = Clock.systemUTC();
         InboxLifecycle[] lifecycle = new InboxLifecycle[1];
         Function<InboxConfig.Consumer, ConsumerObserver> observers = MICROMETER
-                ? c -> MicrometerSupport.observer(c, beans, clock, () -> lifecycle[0].lastReceive(c.name()))
+                ? c -> {
+                    MicrometerSupport.relayGauges(c, beans, () -> lifecycle[0].relays().get(c.name()));
+                    return MicrometerSupport.observer(c, beans, clock, () -> lifecycle[0].lastReceive(c.name()));
+                }
                 : c -> ConsumerObserver.NONE;
         Function<InboxConfig.Consumer, ConsumerObserver> passObservers = MICROMETER
                 ? c -> MicrometerSupport.passObserver(c, beans, clock)
@@ -101,6 +104,18 @@ public class InboxAutoConfiguration {
     InboxRedrive inboxRedrive(InboxLifecycle lifecycle, ConfigurableListableBeanFactory beans) {
         InboxRedrive redrive = request -> lifecycle.redrive().redrive(request);
         return MICROMETER ? MicrometerSupport.metered(redrive, beans) : redrive;
+    }
+
+    /** Health {@code inboxRelays}: DOWN while a relay band is failing or its thread is gone (ADR-0018). */
+    @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.boot.health.contributor.HealthIndicator")
+    static class RelayHealth {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "inboxRelaysHealthIndicator")
+        org.springframework.boot.health.contributor.HealthIndicator inboxRelaysHealthIndicator(InboxLifecycle lifecycle) {
+            return new InboxRelayHealthIndicator(lifecycle::relays, lifecycle::isRunning);
+        }
     }
 
     /** Destinations are looked up on first use, so a consumer-less application needs none. */

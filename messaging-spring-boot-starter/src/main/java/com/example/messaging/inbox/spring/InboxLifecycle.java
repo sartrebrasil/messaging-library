@@ -2,6 +2,7 @@ package com.example.messaging.inbox.spring;
 
 import com.example.messaging.inbox.DefaultInboxRedrive;
 import com.example.messaging.inbox.InboxConsumer;
+import com.example.messaging.inbox.RelayStatus;
 import com.example.messaging.inbox.RedriveRoutes;
 import com.example.messaging.inbox.redrive.Source;
 import org.springframework.beans.factory.DisposableBean;
@@ -169,6 +170,18 @@ public final class InboxLifecycle implements SmartLifecycle, SmartInitializingSi
         AtomicReference<InboxConsumer> ref = current.get(consumer);
         InboxConsumer c = ref == null ? null : ref.get();
         return c == null ? null : c.lastReceive();
+    }
+
+    /** The relay states of every running consumer that has relay bands, for health and metrics. */
+    Map<String, List<RelayStatus>> relays() {
+        Map<String, List<RelayStatus>> result = new LinkedHashMap<>();
+        current.forEach((name, ref) -> {
+            InboxConsumer consumer = ref.get();
+            if (consumer != null && !consumer.relays().isEmpty()) {
+                result.put(name, consumer.relays());
+            }
+        });
+        return result;
     }
 
     /** The running consumer, for tests and diagnostics. */

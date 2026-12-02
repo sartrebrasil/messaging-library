@@ -16,10 +16,12 @@ public final class ReservedAttributes {
     public static final String DEAD_LETTER = "dead_letter";
     /** Contador de entregas do reenvio agendado no Service Bus ({@code RESCHEDULE}). */
     public static final String DELIVERY_COUNT = "delivery_count";
+    /** {@code deduplicationId} nos brokers sem campo próprio para ele (Kafka): vira o {@code messageId} na leitura. */
+    public static final String DEDUPLICATION_ID = "deduplication_id";
     /** Atributos do usuário empacotados em JSON quando não cabem como atributos nativos. */
     public static final String ATTRIBUTES = "attributes";
 
-    public static final Set<String> ALL = Set.of(CONTENT_TYPE, TRACEPARENT, DEAD_LETTER, DELIVERY_COUNT, ATTRIBUTES);
+    public static final Set<String> ALL = Set.of(CONTENT_TYPE, TRACEPARENT, DEAD_LETTER, DELIVERY_COUNT, DEDUPLICATION_ID, ATTRIBUTES);
 
     private ReservedAttributes() {
     }

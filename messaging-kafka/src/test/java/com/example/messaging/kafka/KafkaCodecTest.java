@@ -18,6 +18,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KafkaCodecTest {
 
@@ -104,5 +105,15 @@ class KafkaCodecTest {
                 new byte[]{1}, headers, Optional.empty(), Optional.of((short) 1));
         ReceivedMessage in = KafkaCodec.fromRecord(record, RECEIVED, Duration.ofSeconds(30), null);
         assertEquals(Map.of("tenant", "acme"), in.attributes());
+    }
+
+    @Test
+    void deduplicationIdBecomesTheMessageIdOnTheCopy() {
+        OutgoingMessage copy = OutgoingMessage.ofText("x").withDeduplicationId("pedidos-0-7");
+        ReceivedMessage in = KafkaCodec.fromRecord(delivered(KafkaCodec.toRecord("pedidos-retry", copy), 99, 1),
+                RECEIVED, Duration.ofSeconds(30), null);
+
+        assertEquals("pedidos-0-7", in.messageId());
+        assertTrue(in.attributes().isEmpty(), "o header reservado não aparece como atributo");
     }
 }
