@@ -301,4 +301,44 @@ class KafkaShareMessageReceiverTest {
         assertTrue(receiver.batchesAck());
         assertEquals(5, receiver.deliveryCountLimit());
     }
+
+    private KafkaShareMessageReceiver receiverWithLimit(int limit, MessageSender sender) {
+        return new KafkaShareMessageReceiver(consumer, "t", LOCK, limit, sender, clock);
+    }
+
+    @Test
+    void nackOnLastDeliveryGoesToDeadLetterWithReason() {
+        var limited = receiverWithLimit(2, dlq);
+        consumer.add("a");
+        limited.nack(limited.receive(10, Duration.ofMillis(200)).getFirst(), Duration.ZERO);
+        ReceivedMessage last = limited.receive(10, Duration.ofMillis(200)).getFirst();
+        assertEquals(2, last.deliveryCount().getAsInt());
+
+        limited.nack(last, Duration.ZERO);
+
+        assertEquals(1, dlq.sent.size());
+        assertEquals("delivery-count-limit", dlq.sent.getFirst().deadLetter().reason());
+        assertEquals("ACCEPT:0", consumer.actions.getLast());
+        assertTrue(limited.receive(10, Duration.ofMillis(100)).isEmpty());
+    }
+
+    @Test
+    void nackBeforeLastDeliveryReleases() {
+        var limited = receiverWithLimit(3, dlq);
+        consumer.add("a");
+        limited.nack(limited.receive(10, Duration.ofMillis(200)).getFirst(), Duration.ZERO);
+        assertEquals(List.of("RELEASE:0"), consumer.actions);
+        assertTrue(dlq.sent.isEmpty());
+    }
+
+    @Test
+    void nackOnLastDeliveryWithoutDeadLetterSenderReleases() {
+        var limited = receiverWithLimit(1, null);
+        consumer.add("a");
+        ReceivedMessage last = limited.receive(10, Duration.ofMillis(200)).getFirst();
+
+        limited.nack(last, Duration.ZERO); // não lança: quem lê a própria DLQ não pode derrubar o passe
+
+        assertEquals(List.of("RELEASE:0"), consumer.actions);
+    }
 }

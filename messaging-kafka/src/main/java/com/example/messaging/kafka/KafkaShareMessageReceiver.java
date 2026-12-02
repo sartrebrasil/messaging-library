@@ -63,6 +63,9 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     public static final Duration DEFAULT_LOCK_DURATION = Duration.ofSeconds(30);
     public static final int DEFAULT_DELIVERY_COUNT_LIMIT = 5;
 
+    /** Motivo do dead letter feito pelo receiver quando um {@code nack} chega na última entrega. */
+    static final String LAST_DELIVERY_REASON = "delivery-count-limit";
+    private static final System.Logger LOG = System.getLogger(KafkaShareMessageReceiver.class.getName());
     private static final String ACK_MODE = "share.acknowledgement.mode";
     private static final Duration POLL_SLICE = Duration.ofMillis(200);
     /** Quanto o {@code ack} e o {@code extendLease} esperam o {@code poll} devolver um record renovado. */
@@ -82,6 +85,7 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     private Duration lockDuration;
     private long stamps;
     private volatile boolean closed;
+    private boolean warnedLastDelivery;
 
     public KafkaShareMessageReceiver(ShareConsumer<byte[], byte[]> consumer, String topic) {
         this(consumer, topic, DEFAULT_LOCK_DURATION, DEFAULT_DELIVERY_COUNT_LIMIT, null);
@@ -226,6 +230,11 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
             }
             entry.handed = true;
             entry.leaseExpiresAt = expires;
+            if (!warnedLastDelivery && entry.record.deliveryCount().map(c -> c >= deliveryCountLimit).orElse(false)) {
+                warnedLastDelivery = true;
+                LOG.log(System.Logger.Level.WARNING, "Receiver de " + topic + ": " + entry.id + " está na última entrega ("
+                        + deliveryCountLimit + "); sem dead letter, o broker o arquiva");
+            }
             out.add(KafkaCodec.fromRecord(entry.record, entry.lockedAt, lockDuration, new Handle(this, entry.id, entry.stamp)));
         }
         return out;
@@ -331,6 +340,16 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         if (redeliverAfter.isNegative() || !redeliverAfter.isZero()) {
             throw new IllegalArgumentException("O Kafka não tem atraso no nack; esperado " + Duration.ZERO + ", veio "
                     + redeliverAfter);
+        }
+        if (message.deliveryCount().orElse(0) >= deliveryCountLimit) {
+            // O broker arquiva o record em silêncio depois do limite: sem a DLQ, esta devolução o perderia (ADR-0012)
+            if (deadLetterSender != null) {
+                deadLetter(message, LAST_DELIVERY_REASON);
+                return;
+            }
+            LOG.log(System.Logger.Level.ERROR, "Receiver de " + topic + " devolve " + message.messageId()
+                    + " na entrega " + message.deliveryCount().getAsInt() + " do limite " + deliveryCountLimit
+                    + " e não tem sender de DLQ: o broker arquiva o record em silêncio");
         }
         keeper.release(message);
         settle(List.of(message), AcknowledgeType.RELEASE, "nack").values().stream().findFirst().ifPresent(e -> {
