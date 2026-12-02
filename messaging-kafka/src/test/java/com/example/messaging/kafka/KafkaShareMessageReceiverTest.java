@@ -347,6 +347,7 @@ class KafkaShareMessageReceiverTest {
         consumer.stealExpired = true;
         consumer.add("a");
         ReceivedMessage m = receive().getFirst();
+        clock.advance(Duration.ofSeconds(10)); // fora da janela de coalescência
         consumer.expireLock(0); // o lock venceu no broker antes do RENEW chegar
 
         long start = System.nanoTime();
@@ -366,6 +367,7 @@ class KafkaShareMessageReceiverTest {
         consumer.neverResurface = true;
         consumer.add("a");
         ReceivedMessage m = receive().getFirst();
+        clock.advance(Duration.ofSeconds(10));
         assertThrows(com.example.messaging.MessagingException.class, () -> receiver.extendLease(m, LOCK));
 
         clock.advance(LOCK.plusSeconds(1));
@@ -375,5 +377,44 @@ class KafkaShareMessageReceiverTest {
         assertEquals("a", again.bodyAsString());
         assertThrows(LeaseExpiredException.class, () -> receiver.ack(m));
         receiver.ack(again);
+    }
+
+    /** Um keepAlive por mensagem, todos disparando juntos: uma rodada de RENEW cobre todos, não uma por mensagem. */
+    @Test
+    void extendLeaseOfManyMessagesRenewsTheBatchOnce() {
+        for (int i = 0; i < 5; i++) {
+            consumer.add("m" + i);
+        }
+        List<ReceivedMessage> held = receive();
+        assertEquals(5, held.size());
+        clock.advance(Duration.ofSeconds(20));
+
+        for (ReceivedMessage m : held) {
+            receiver.extendLease(m, LOCK);
+        }
+
+        assertEquals(5, consumer.actions.stream().filter(a -> a.startsWith("RENEW")).count(),
+                "cada record foi renovado uma vez, não uma vez por extendLease (custo quadrático)");
+        held.forEach(receiver::ack);
+    }
+
+    /** O poll que devolve os renovados traz no máximo max.poll.records: segurar mais que isso perde os locks (F10). */
+    @Test
+    void receiverStopsPollingWhileItHoldsAsManyRecordsAsItCanRenew() {
+        receiver.withMaxHeld(3);
+        for (int i = 0; i < 5; i++) {
+            consumer.add("m" + i);
+        }
+        List<ReceivedMessage> first = receiver.receive(10, Duration.ofMillis(200));
+        int pollsWhileHolding = consumer.polls;
+
+        List<ReceivedMessage> more = receiver.receive(10, Duration.ofMillis(300));
+
+        assertTrue(first.size() >= 3);
+        assertTrue(more.isEmpty(), "no teto, o receiver não traz mais records");
+        assertEquals(pollsWhileHolding, consumer.polls, "no teto, não faz poll");
+        first.forEach(receiver::ack);
+        consumer.add("depois");
+        assertFalse(receiver.receive(10, Duration.ofMillis(200)).isEmpty(), "com folga, volta a receber");
     }
 }

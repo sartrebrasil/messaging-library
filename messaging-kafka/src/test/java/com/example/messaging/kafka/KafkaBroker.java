@@ -115,6 +115,13 @@ final class KafkaBroker {
                 Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap, ConsumerConfig.GROUP_ID_CONFIG, group)));
     }
 
+    /** Com {@code max.poll.records} escolhido pelo teste. */
+    static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group, int maxPollRecords) {
+        return new KafkaShareConsumer<>(KafkaShareMessageReceiver.consumerConfig(
+                Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap, ConsumerConfig.GROUP_ID_CONFIG, group,
+                        "max.poll.records", String.valueOf(maxPollRecords))));
+    }
+
     /** Config de grupo (ex.: {@code share.record.lock.duration.ms}), via Admin. */
     static void setGroupConfig(String group, String key, String value) {
         try (Admin admin = admin()) {

@@ -13,7 +13,7 @@
 | (1) Ack depois do lock vencido | **Não passa em silêncio.** `acknowledge()` não lança; o `commitSync()` devolve `Map<TopicIdPartition, Optional<KafkaException>>` com `InvalidRecordStateException` ("The acknowledgement of delivery could not be completed") para a partição | `ackAfterLockExpiredReturnsError` |
 | (2) `RENEW` em modo explícito | **Estende o lock** (5 renovações em 6 s com lock de 2 s: nenhuma reentrega para outro consumer; `commitSync` sem erro). **Mas** depois do `commitSync` do `RENEW` o record fica não-confirmável: `acknowledge(record, X)` lança `IllegalStateException("The record cannot be acknowledged.")` até que um `poll()` devolva o record de novo (mesmo offset, mesmo `deliveryCount`). Só então ele pode receber `ACCEPT`/`RELEASE`/novo `RENEW` | `renewExtendsLock`, `acceptRightAfterRenewWithoutPoll` |
 | (5) `poll` com records sem ack, modo explícito | **Lança `IllegalStateException("All records must be acknowledged in explicit acknowledgement mode.")`**, também quando só parte dos records do poll anterior tem ack. Um `RENEW` conta como ack para o `poll` (o `poll` seguinte devolve os renovados) | `pollWithUnackedRecordsInExplicitMode`, `acceptRightAfterRenewWithoutPoll` |
-| (6) Locks por partição com `RENEW` | **Inconclusivo.** Como o `RENEW` devolve o record no `poll`, a contagem do teste (22988 "adquiridos" de 2500 produzidos) é de reentregas dos renovados, não de locks distintos. Não foi medido o limite `group.share.partition.max.record.locks` | `renewHoldsManyLocks` |
+| (6) Locks por partição com `RENEW` | **Resolvido depois, ver "Medições adicionais".** Primeira tentativa: Como o `RENEW` devolve o record no `poll`, a contagem do teste (22988 "adquiridos" de 2500 produzidos) é de reentregas dos renovados, não de locks distintos. Não foi medido o limite `group.share.partition.max.record.locks` | `renewHoldsManyLocks` |
 
 ## Impacto no design
 
@@ -33,3 +33,17 @@
 | Entrada no grupo leva alguns segundos no primeiro `poll` | O contrato usa `settle` de 30 s |
 
 Contratos no Kafka real: core 30 testes (5 pulados: 4 de ordem e atraso por capability, mais `nackAboveMaximumDelayIsRejected`), inbox 15 (2 pulados: `brokerDelayThenDeadLetter` por capability e `nativeDeliveryLimitIsWhatTheBrokerDoes`, porque o adapter troca o arquivamento do broker por dead letter).
+
+## Medições adicionais (2026-12-02, `ShareGroupBehaviorTest`, desabilitado; lock de 2 s)
+
+| Medição | Resultado | Consequência |
+|---|---|---|
+| 200 records em mãos de um receiver, um `keepAlive` por record, por 60 s (30 locks), `max.poll.records=500` | Nenhum perdido; outro consumer não recebeu nada; `ackAll` sem falha | Este é o padrão do receiver (`maxHeld` 200) |
+| 200 em mãos com `max.poll.records=100` | 100 perdidos; o outro consumer recebeu 1408 reentregas | O `poll` que devolve os renovados traz no máximo `max.poll.records`; sem folga a renovação não fecha |
+| 100 em mãos com `max.poll.records=100` | Os 100 perdidos | Nem encher o teto funciona: o receiver para de pegar records em `maxHeld` (padrão 40% do `max.poll.records`) |
+| Um `extendLease` por record, cada um renovando todos | Mesma perda; o custo era quadrático mas não era a causa | O receiver agrupa: um `extendLease` dentro de 1/6 do lock da última renovação não renova de novo |
+| Limite `group.share.partition.max.record.locks` (2000) | **Não alcançado:** com `max.poll.records` 100, um receiver pega no máximo ~100 de uma partição | O teto prático por receiver é o `maxHeld`, bem abaixo do limite do broker |
+| 3 consumers ativos, 3 partições, 300 records | **Um consumer pega todos** (A, ou C, conforme a execução) em ~12 s; os outros 0 | Não há distribuição por receiver em rajada curta; o paralelismo é por receivers que fazem `poll` ao mesmo tempo sob carga |
+| Um consumer "preso" (entrou, pegou 30, nunca mais faz `poll`, não sai do grupo) + 2 ativos + 300 novos | **Não determinístico:** numa execução o ativo levou os 300 em 6 s; em outra **ninguém levou nada em 90 s** | Um consumer parado mas dentro do grupo pode privar o grupo (o cliente faz prefetch em segundo plano). `shutdown` e `close()` do worker importam; o health check deve olhar `lastReceive` |
+
+Limitações: uma execução por configuração (exceto o consumer preso, duas); broker de nó único; lock de 2 s torna a renovação mais apertada que os 30 s padrão. Falta medir com lock de 30 s por 15 min corridos e com o grupo sob carga real.

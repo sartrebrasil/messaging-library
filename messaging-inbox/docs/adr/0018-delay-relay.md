@@ -51,8 +51,8 @@ o destino principal. Sem `relay`, nada muda (o Rabbit segue com TTL).
   cada lock precisa de `RENEW` até vencer. O spike F10 não conseguiu medir o
   limite (o `RENEW` devolve o record no `poll`; ver o spike). O relay recebe até
   `max-messages-per-poll` por `receive`, mas o `keepAlive` do Kafka renova também o que
-  cada `poll` extra traz (limitado por `max.poll.records`, padrão 100 no
-  `consumerConfig`); o
+  cada `poll` extra traz (o receiver Kafka segura no máximo 200 records em
+  mãos, medido no F10); o
   README da inbox limita o atraso das faixas no Kafka a o que o loadtest
   sustentar.
 - Atrasos maiores que o lock do grupo dependem do `RENEW` do `keepAlive`

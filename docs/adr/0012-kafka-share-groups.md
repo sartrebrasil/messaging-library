@@ -71,8 +71,13 @@ records em mãos:
   worker preso no handler, sem nenhum `receive` no meio.
 - Um `RENEW` que o broker recusa (o lock venceu antes de chegar) volta como erro
   da partição no `commit`, e o record é descartado do receiver; um renovado que
-  o `poll` não devolve até o fim do lock também é esquecido. O buffer é limitado
-  pelo `max.poll.records` do consumer (padrão 100 no `consumerConfig`).
+  o `poll` não devolve até o fim do lock também é esquecido. O `poll` que
+  devolve os renovados traz no máximo `max.poll.records` por vez e, perto desse
+  teto, a renovação não fecha (F10: 200 em mãos com `max.poll.records=500` por
+  60 s sem perda; 100 com 100 perderam tudo). Por isso o receiver só segura
+  `maxHeld` records ao mesmo tempo (padrão 200; `max.poll.records` 500 no
+  `consumerConfig`) e, no teto, espera acks em vez de fazer `poll`. Um
+  `extendLease` logo depois de uma rodada de renovação não renova de novo.
 - O modo de ack é `explicit`, sempre. `KafkaShareMessageReceiver.consumerConfig`
   recusa `implicit` e força `explicit`.
 - `ack` confirma pelo `ConsumerRecord`; a sobrecarga por offset não funciona

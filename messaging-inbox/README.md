@@ -436,7 +436,7 @@ SecurityFilterChain actuator(HttpSecurity http) throws Exception {
   ```
 
   A vazão de uma faixa é limitada pelos locks que o relay segura ao mesmo tempo (o `max-messages-per-poll` do receiver e,
-  no Kafka, os records que cada `poll` extra do `keepAlive` traz, até `max.poll.records`, padrão 100) e cada um precisa
+  no Kafka, os records que cada `poll` extra do `keepAlive` traz, até o teto de 200 que o receiver segura em mãos) e cada um precisa
   de um `RENEW` até vencer; mantenha as faixas curtas (o loadtest só exercitou 1 s).
 
 A lib não cria filas. Para cada receiver, crie a fila principal, a `failed` e, se usar, a DLQ e as filas de retry.

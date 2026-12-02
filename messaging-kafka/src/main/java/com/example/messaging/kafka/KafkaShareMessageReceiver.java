@@ -63,7 +63,9 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     public static final Duration DEFAULT_LOCK_DURATION = Duration.ofSeconds(30);
     public static final int DEFAULT_DELIVERY_COUNT_LIMIT = 5;
     /** {@code max.poll.records} que {@link #consumerConfig} usa quando a aplicação não define. */
-    public static final int DEFAULT_MAX_POLL_RECORDS = 100;
+    public static final int DEFAULT_MAX_POLL_RECORDS = 500;
+    /** Records em mãos que o receiver segura com {@value #DEFAULT_MAX_POLL_RECORDS} de {@code max.poll.records}: 200 foi medido sem perda por 60 s (F10). */
+    public static final int DEFAULT_MAX_HELD = 200;
 
     /** Motivo do dead letter feito pelo receiver quando um {@code nack} chega na última entrega. */
     static final String LAST_DELIVERY_REASON = "delivery-count-limit";
@@ -72,6 +74,8 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     private static final Duration POLL_SLICE = Duration.ofMillis(200);
     private static final Duration RESURFACE_TIMEOUT = Duration.ofSeconds(10);
     private static final int MAX_BATCH = 500;
+    /** Um {@code extendLease} dentro de 1/6 do lock da última renovação não renova de novo. */
+    private static final int RENEW_COALESCE = 6;
 
     private final ShareConsumer<byte[], byte[]> consumer;
     private final String topic;
@@ -84,6 +88,8 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     private final Map<String, Entry> entries = new LinkedHashMap<>();
     private Admin admin;
     private Duration lockDuration;
+    /** Records em mãos acima disto o receiver não pega mais: o poll devolve no máximo {@code max.poll.records} renovados. */
+    private int maxHeld = DEFAULT_MAX_HELD;
     /** Quanto o {@code ack} e o {@code extendLease} esperam o {@code poll} devolver um record renovado. */
     Duration resurfaceTimeout = RESURFACE_TIMEOUT;
     private long stamps;
@@ -144,6 +150,27 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         return result;
     }
 
+    /**
+     * Quantos records o receiver segura ao mesmo tempo (entregues mais buffer). O {@code poll} que devolve os records
+     * renovados traz no máximo {@code max.poll.records} por vez, e perto desse teto a renovação não fecha e os locks
+     * vencem (medido no F10 com lock de 2 s: 200 em mãos com {@code max.poll.records=500} não perderam nada em 60 s;
+     * 200 com 100 perderam 100, e 100 com 100 perderam os 100). O padrão ({@value #DEFAULT_MAX_HELD}) é o que foi
+     * medido com o {@code max.poll.records} de {@link #consumerConfig} ({@value #DEFAULT_MAX_POLL_RECORDS}); ao mudar
+     * um, mantenha a razão de 40% ou menos.
+     */
+    public KafkaShareMessageReceiver withMaxHeld(int maxHeld) {
+        if (maxHeld < 1) {
+            throw new IllegalArgumentException("maxHeld precisa ser >= 1: " + maxHeld);
+        }
+        lock.lock();
+        try {
+            this.maxHeld = maxHeld;
+        } finally {
+            lock.unlock();
+        }
+        return this;
+    }
+
     public int deliveryCountLimit() {
         return deliveryCountLimit;
     }
@@ -190,6 +217,7 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         int max = Math.min(maxMessages, MAX_BATCH);
         long deadline = System.nanoTime() + maxWait.toNanos();
         while (true) {
+            boolean atCapacity = false;
             lock.lock();
             try {
                 if (closed) {
@@ -200,17 +228,31 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
                     return ready;
                 }
                 long remaining = deadline - System.nanoTime();
-                releaseExpiredAndRenewHeld();
-                poll(Duration.ofNanos(Math.max(0, Math.min(remaining, POLL_SLICE.toNanos()))));
-                ready = drain(max);
-                if (!ready.isEmpty()) {
-                    return ready;
+                if (entries.size() >= maxHeld) {
+                    // no teto: esperar acks (de outras threads) em vez de trazer mais records que não dá para renovar
+                    atCapacity = true;
+                } else {
+                    releaseExpiredAndRenewHeld();
+                    poll(Duration.ofNanos(Math.max(0, Math.min(remaining, POLL_SLICE.toNanos()))));
+                    ready = drain(max);
+                    if (!ready.isEmpty()) {
+                        return ready;
+                    }
                 }
             } finally {
                 lock.unlock();
             }
-            if (deadline - System.nanoTime() <= 0) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
                 return List.of();
+            }
+            if (atCapacity) {
+                try {
+                    Thread.sleep(Duration.ofNanos(Math.min(left, POLL_SLICE.toNanos())));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return List.of();
+                }
             }
         }
     }
@@ -485,6 +527,12 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
             if (entry == null || entry.stamp != handle.stamp() || !entry.handed || !now.isBefore(entry.leaseExpiresAt)) {
                 throw expired("extendLease", handle.id());
             }
+            // Um keepAlive por mensagem dispara quase junto, e uma rodada renova todos os records em mãos: quem chega
+            // logo depois de uma rodada não renova de novo (senão o custo é quadrático e os locks vencem, F10).
+            if (now.isBefore(entry.lockedAt.plus(lockDuration.dividedBy(RENEW_COALESCE)))) {
+                entry.leaseExpiresAt = max(entry.leaseExpiresAt, entry.lockedAt.plus(lockDuration));
+                return;
+            }
             releaseExpiredAndRenewHeld();
             resurface();
             if (entries.get(handle.id()) != entry) {
@@ -565,6 +613,10 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         } finally {
             lock.unlock();
         }
+    }
+
+    private static Instant max(Instant a, Instant b) {
+        return a.isAfter(b) ? a : b;
     }
 
     private Handle own(ReceivedMessage message) {
