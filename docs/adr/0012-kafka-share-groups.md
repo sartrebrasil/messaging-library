@@ -41,7 +41,7 @@ e o contrato não mudam. Sem Spring Kafka (ADR-0001): o SDK oficial,
 |---|---|
 | Destino do sender | Tópico |
 | Destino do receiver | Tópico mais share group (o papel da subscription, ADR-0003) |
-| `messageId` | `tópico-partição-offset` (o Kafka não tem id) |
+| `messageId` | `tópico-partição-offset` (o Kafka não tem id), ou o `deduplicationId` da cópia, gravado como header reservado: as cópias da inbox (retry, relay) mantêm o id original |
 | `orderingKey` | Key do record. Só afeta a partição; não dá ordem no consumo (`orderedDelivery = false`) |
 | Atributos, `contentType`, `traceparent` | Headers do record |
 | `deliveryCount` | `ConsumerRecord.deliveryCount()` |
@@ -93,9 +93,15 @@ Para a mensagem não sumir sem passar pela `failed`:
   `deadLetter(mensagem, "delivery-count-limit")` no próprio receiver, quando ele
   tem sender de DLQ. Isso cobre o caminho principal, o `nack(0)` do passe de
   nível 3, o do redrive e o do `DelayRelay`, sem mudar a inbox.
+- O mesmo vale para os outros caminhos em que o receiver devolve um record: lease
+  vencido antes do próximo `poll` e `close()`. Na última entrega o receiver copia
+  para a DLQ (melhor esforço: o record pode já ter vencido no broker).
 - Sem sender de DLQ (o receiver que lê a própria DLQ ou a `failed`), o `nack`
   faz `RELEASE` e registra um log ERROR. Esses grupos precisam de limite alto: o
   máximo do broker é 25 (`group.share.max.delivery.count.limit`).
+- Com o `Admin` (`withAdmin(admin, group)`), o receiver lê o `share.delivery.count.limit` e o lock reais do
+  share group no primeiro `receive` e no `checkAccess`, e usa o do grupo quando o
+  limite declarado é maior (com aviso): um limite acima do real desligaria a guarda.
 - A inbox gasta uma entrega por mensagem (1 com `hold` ou `retry-queues`), mais
   o lease vencido e o shutdown. O starter falha no startup com
   `delivery-count-limit` abaixo de 3 ou acima de 25 (acima do máximo do broker, a

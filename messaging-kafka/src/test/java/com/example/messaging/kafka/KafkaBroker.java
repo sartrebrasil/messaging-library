@@ -25,7 +25,7 @@ import java.util.Map;
 import java.util.Properties;
 
 /** Um Kafka 4.3 (KRaft, share groups) por JVM, compartilhado pelos testes. Tópicos criados pelo teste. */
-final class KafkaBroker {
+public final class KafkaBroker {
 
     static final String IMAGE = "apache/kafka:4.3.1";
 
@@ -35,7 +35,7 @@ final class KafkaBroker {
     private KafkaBroker() {
     }
 
-    static synchronized void start() throws Exception {
+    public static synchronized void start() throws Exception {
         if (container != null) {
             return;
         }
@@ -76,22 +76,31 @@ final class KafkaBroker {
         }
     }
 
-    static String logs() {
+    public static String logs() {
         return container.getLogs();
     }
 
-    static String bootstrap() {
+    public static String bootstrap() {
         return bootstrap;
     }
 
-    static Admin admin() {
+    public static Admin admin() {
         return Admin.create(Map.of("bootstrap.servers", bootstrap));
     }
 
-    static String topic(String name, int partitions) {
+    public static String topic(String name, int partitions) {
         try (Admin admin = admin()) {
             if (!admin.listTopics().names().get().contains(name)) {
                 admin.createTopics(List.of(new NewTopic(name, partitions, (short) 1))).all().get();
+            }
+            // o createTopics volta antes de o metadata chegar a todos: espera o tópico aparecer no describe
+            for (int i = 0; i < 50; i++) {
+                try {
+                    admin.describeTopics(List.of(name)).allTopicNames().get();
+                    break;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    Thread.sleep(100);
+                }
             }
             return name;
         } catch (Exception e) {
@@ -99,7 +108,7 @@ final class KafkaBroker {
         }
     }
 
-    static Producer<byte[], byte[]> producer() {
+    public static Producer<byte[], byte[]> producer() {
         Properties p = new Properties();
         p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
@@ -110,20 +119,20 @@ final class KafkaBroker {
     }
 
     /** Consumer de share group em modo explícito. */
-    static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group) {
+    public static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group) {
         return new KafkaShareConsumer<>(KafkaShareMessageReceiver.consumerConfig(
                 Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap, ConsumerConfig.GROUP_ID_CONFIG, group)));
     }
 
     /** Com {@code max.poll.records} escolhido pelo teste. */
-    static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group, int maxPollRecords) {
+    public static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group, int maxPollRecords) {
         return new KafkaShareConsumer<>(KafkaShareMessageReceiver.consumerConfig(
                 Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap, ConsumerConfig.GROUP_ID_CONFIG, group,
                         "max.poll.records", String.valueOf(maxPollRecords))));
     }
 
     /** Config de grupo (ex.: {@code share.record.lock.duration.ms}), via Admin. */
-    static void setGroupConfig(String group, String key, String value) {
+    public static void setGroupConfig(String group, String key, String value) {
         try (Admin admin = admin()) {
             var resource = new ConfigResource(ConfigResource.Type.GROUP, group);
             admin.incrementalAlterConfigs(Map.of(resource, (Collection<AlterConfigOp>) List.of(
@@ -133,14 +142,22 @@ final class KafkaBroker {
         }
     }
 
+    /** Com propriedades extras do cliente (ex.: {@code max.poll.interval.ms}). */
+    public static KafkaShareConsumer<byte[], byte[]> shareConsumer(String group, Map<String, String> extra) {
+        Map<String, Object> config = new java.util.HashMap<>(Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap,
+                ConsumerConfig.GROUP_ID_CONFIG, group));
+        config.putAll(extra);
+        return new KafkaShareConsumer<>(KafkaShareMessageReceiver.consumerConfig(config));
+    }
+
     /** Grupo de teste com {@code delivery.count.limit} próprio. */
-    static void prepareGroup(String group, int lockMs, int deliveryCountLimit) {
+    public static void prepareGroup(String group, int lockMs, int deliveryCountLimit) {
         prepareGroup(group, lockMs);
         setGroupConfig(group, "share.delivery.count.limit", String.valueOf(deliveryCountLimit));
     }
 
     /** Grupo de teste: lock curto e leitura desde o início do tópico. */
-    static void prepareGroup(String group, int lockMs) {
+    public static void prepareGroup(String group, int lockMs) {
         setGroupConfig(group, "share.record.lock.duration.ms", String.valueOf(lockMs));
         setGroupConfig(group, "share.auto.offset.reset", "earliest");
     }

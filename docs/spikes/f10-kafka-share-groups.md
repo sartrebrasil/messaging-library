@@ -46,4 +46,26 @@ Contratos no Kafka real: core 30 testes (5 pulados: 4 de ordem e atraso por capa
 | 3 consumers ativos, 3 partições, 300 records | **Um consumer pega todos** (A, ou C, conforme a execução) em ~12 s; os outros 0 | Não há distribuição por receiver em rajada curta; o paralelismo é por receivers que fazem `poll` ao mesmo tempo sob carga |
 | Um consumer "preso" (entrou, pegou 30, nunca mais faz `poll`, não sai do grupo) + 2 ativos + 300 novos | **Não determinístico:** numa execução o ativo levou os 300 em 6 s; em outra **ninguém levou nada em 90 s** | Um consumer parado mas dentro do grupo pode privar o grupo (o cliente faz prefetch em segundo plano). `shutdown` e `close()` do worker importam; o health check deve olhar `lastReceive` |
 
-Limitações: uma execução por configuração (exceto o consumer preso, duas); broker de nó único; lock de 2 s torna a renovação mais apertada que os 30 s padrão. Falta medir com lock de 30 s por 15 min corridos e com o grupo sob carga real.
+### Fechando o que ficou em aberto (mesmo dia)
+
+| Medição | Resultado |
+|---|---|
+| 200 em mãos, lock padrão de 30 s, 15 min corridos (`keepAlive` por record) | **Nenhum perdido, nenhum roubado, `ackAll` sem falha** (908 s) |
+| `DelayRelay` contra o Kafka real, atraso de 75 s (2,5 locks), 50 mensagens | 50 de 50, sem duplicata; a primeira a 75,03 s e a última a 76,5 s |
+| Consumer preso com `max.poll.interval.ms=10000` (3 rodadas) | O ativo passou a receber em 10,3 s, 10,3 s e 5,2 s: **o consumer parado sai do grupo ao passar o `max.poll.interval.ms`** e os outros assumem. O padrão do cliente é 5 min, então a privação de um consumer preso dura até lá |
+| 200 em mãos com 3000 records esperando no tópico, 60 s | Nenhum perdido; o receiver nunca passou de 200 em mãos: o backlog não entra no buffer enquanto os 200 estão renovados |
+| Carga com 4 receivers no mesmo grupo (loadtest, 10 000 mensagens) | Drenou, sem duplicata (`dup=0`), 255 msg/s |
+
+Recomendação: a privação por consumer preso é limitada pelo `max.poll.interval.ms`; se 5 min for muito, defina um valor menor em `messaging.providers.<n>.consumer` (precisa ficar acima do intervalo entre `poll`s do worker, que o `keepAlive` e o `receive` mantêm abaixo do lock).
+
+Limitações: uma execução por configuração (o consumer preso, três); broker de nó único, sem rede entre cliente e broker.
+
+## Menores adiados (revisão final, sem correção)
+
+- A faixa do relay herda as options do receiver principal; com o `Admin` o limite e o lock passam a ser os do grupo real, mas sem `Admin` o log de "broker arquiva" pode sair falso.
+- Os relays param um de cada vez (sinalizar todos e depois dar `join` seria melhor).
+- O `ackAll` marca como falha todos os records da partição com erro, inclusive os que o broker aceitou (só log e métrica ficam errados).
+- Uma exceção do `commitSync` que escapa do `ackAll` não vira falha por mensagem.
+- Mensagens seguradas não são soltas quando o relay para durante um backoff (voltam quando o lease vence).
+- Se o construtor do receiver lançar depois de o consumer ter sido criado, o consumer vaza.
+- O ack em lote passou a valer pelo starter também para SQS e Pub/Sub (efeito do conserto do `batchesAck` no `MessagingDestinations`).

@@ -417,4 +417,57 @@ class KafkaShareMessageReceiverTest {
         consumer.add("depois");
         assertFalse(receiver.receive(10, Duration.ofMillis(200)).isEmpty(), "com folga, volta a receber");
     }
+
+    @Test
+    void anExpiredRecordOnItsLastDeliveryGoesToTheDeadLetterInsteadOfBeingReleased() {
+        var limited = receiverWithLimit(1, dlq);
+        consumer.add("a");
+        limited.receive(10, Duration.ofMillis(200));
+        clock.advance(LOCK.plusSeconds(1));
+        consumer.add("b");
+
+        limited.receive(10, Duration.ofMillis(200));
+
+        assertEquals(1, dlq.sent.size());
+        assertEquals("delivery-count-limit", dlq.sent.getFirst().deadLetter().reason());
+        assertEquals("a", dlq.sent.getFirst().body().length == 1 ? new String(dlq.sent.getFirst().body()) : "?");
+        assertTrue(consumer.actions.contains("ACCEPT:0"));
+    }
+
+    @Test
+    void closingWhileHoldingARecordOnItsLastDeliveryCopiesItToTheDeadLetter() {
+        var limited = receiverWithLimit(1, dlq);
+        consumer.add("a");
+        limited.receive(10, Duration.ofMillis(200));
+
+        limited.close();
+
+        assertEquals(1, dlq.sent.size());
+        assertEquals("delivery-count-limit", dlq.sent.getFirst().deadLetter().reason());
+    }
+
+    @Test
+    void lastDeliveryWithoutADeadLetterSenderStillReleasesOnExpiry() {
+        var limited = receiverWithLimit(1, null);
+        consumer.add("a");
+        limited.receive(10, Duration.ofMillis(200));
+        clock.advance(LOCK.plusSeconds(1));
+
+        limited.receive(10, Duration.ofMillis(200)); // não lança
+
+        assertTrue(consumer.actions.contains("RELEASE:0"));
+    }
+
+    @Test
+    void notTheLastDeliveryIsReleasedNotDeadLettered() {
+        var limited = receiverWithLimit(5, dlq);
+        consumer.add("a");
+        limited.receive(10, Duration.ofMillis(200));
+        clock.advance(LOCK.plusSeconds(1));
+
+        limited.receive(10, Duration.ofMillis(200));
+
+        assertTrue(dlq.sent.isEmpty());
+        assertTrue(consumer.actions.contains("RELEASE:0"));
+    }
 }

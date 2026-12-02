@@ -100,7 +100,7 @@ class KafkaContractTest extends MessagingContract {
     void receiverCheckAccessReportsMissingTopic() {
         try (var admin = KafkaBroker.admin();
              var receiver = new KafkaShareMessageReceiver(KafkaBroker.shareConsumer("missing-g"), "nao-existe", LOCK, 5, null)
-                     .withAdmin(admin)) {
+                     .withAdmin(admin, "missing-g")) {
             assertThrows(DestinationNotFoundException.class, receiver::checkAccess);
         }
     }
@@ -152,6 +152,23 @@ class KafkaContractTest extends MessagingContract {
             assertEquals("delivery-count-limit", dead.deadLetter().reason());
             dlq.ack(dead);
             assertTrue(receiver.receive(1, Duration.ofSeconds(3)).isEmpty());
+        }
+    }
+
+    /** O limite declarado (25) maior que o do share group (3): o receiver usa o do grupo, senão a guarda nunca dispararia. */
+    @Test
+    void declaredLimitAboveTheGroupsIsReplacedByTheGroups() {
+        String topic = KafkaBroker.topic("contract-sync-" + UUID.randomUUID(), 1);
+        String group = "contract-sync-g-" + UUID.randomUUID();
+        KafkaBroker.prepareGroup(group, 7000, 3);
+        try (var admin = KafkaBroker.admin();
+             KafkaShareMessageReceiver receiver = new KafkaShareMessageReceiver(KafkaBroker.shareConsumer(group), topic,
+                     LOCK, 25, null).withAdmin(admin, group)) {
+            assertEquals(25, receiver.deliveryCountLimit());
+
+            receiver.checkAccess();
+
+            assertEquals(3, receiver.deliveryCountLimit());
         }
     }
 }

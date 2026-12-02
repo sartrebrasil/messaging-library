@@ -12,12 +12,15 @@ import com.example.messaging.OutgoingMessage;
 import com.example.messaging.ReceivedMessage;
 import com.example.messaging.spi.LeaseKeeper;
 import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.Config;
+import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.consumer.AcknowledgeType;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.ShareConsumer;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 
@@ -79,7 +82,7 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
 
     private final ShareConsumer<byte[], byte[]> consumer;
     private final String topic;
-    private final int deliveryCountLimit;
+    private volatile int deliveryCountLimit;
     private final MessageSender deadLetterSender;
     private final InstantSource clock;
     private final LeaseKeeper keeper = new LeaseKeeper(this::extendLease);
@@ -87,6 +90,8 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     /** Records em mãos do receiver (no buffer ou entregues) e ainda sem ack, por id. */
     private final Map<String, Entry> entries = new LinkedHashMap<>();
     private Admin admin;
+    private String group;
+    private boolean groupConfigRead;
     private Duration lockDuration;
     /** Records em mãos acima disto o receiver não pega mais: o poll devolve no máximo {@code max.poll.records} renovados. */
     private int maxHeld = DEFAULT_MAX_HELD;
@@ -171,6 +176,17 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         return this;
     }
 
+    /** Records em mãos do receiver (entregues mais o buffer): para testes e diagnóstico. */
+    int held() {
+        lock.lock();
+        try {
+            return entries.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** O limite em uso: o declarado, ou o do grupo se for menor ({@link #withAdmin}). */
     public int deliveryCountLimit() {
         return deliveryCountLimit;
     }
@@ -213,6 +229,10 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         }
         if (maxWait.isNegative()) {
             throw new IllegalArgumentException("maxWait negativo: " + maxWait);
+        }
+        if (!groupConfigRead) {
+            groupConfigRead = true;
+            syncGroupConfig();
         }
         int max = Math.min(maxMessages, MAX_BATCH);
         long deadline = System.nanoTime() + maxWait.toNanos();
@@ -305,8 +325,10 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
             }
             Instant expires = entry.handed ? entry.leaseExpiresAt : entry.lockedAt.plus(lockDuration);
             boolean expired = !now.isBefore(expires);
-            if (!call(() -> consumer.acknowledge(entry.record,
-                    expired ? AcknowledgeType.RELEASE : AcknowledgeType.RENEW))) {
+            // na última entrega, devolver é perder: o broker arquiva o record em silêncio (ADR-0012)
+            boolean saved = expired && deadLetterLastDelivery(entry);
+            AcknowledgeType type = saved ? AcknowledgeType.ACCEPT : expired ? AcknowledgeType.RELEASE : AcknowledgeType.RENEW;
+            if (!call(() -> consumer.acknowledge(entry.record, type))) {
                 // o cliente já não reconhece o record: não é mais nosso
                 entries.remove(entry.id);
                 continue;
@@ -386,7 +408,16 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     public AckResult ackAll(List<ReceivedMessage> messages) {
         messages.forEach(keeper::release);
         Map<String, MessagingException> failures = settle(messages, AcknowledgeType.ACCEPT, "ackAll");
-        return new AckResult(failures);
+        // as falhas saem por messageId da mensagem, que pode ser o deduplicationId da cópia e não o tópico-partição-offset
+        Map<String, String> publicIds = new HashMap<>();
+        for (ReceivedMessage message : messages) {
+            if (message.handle() instanceof Handle handle) {
+                publicIds.put(handle.id(), message.messageId());
+            }
+        }
+        Map<String, MessagingException> byMessageId = new HashMap<>();
+        failures.forEach((id, failure) -> byMessageId.put(publicIds.getOrDefault(id, id), failure));
+        return new AckResult(byMessageId);
     }
 
     /** Sempre imediato (RELEASE): o Kafka não tem atraso ({@link Capabilities#delayedRedelivery()} é {@code false}). */
@@ -559,21 +590,88 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         if (deadLetterSender == null) {
             throw new UnsupportedOperationException("Receiver de " + topic + " sem sender de DLQ configurado");
         }
-        OutgoingMessage copy = OutgoingMessage.copyOf(message)
-                .withOrderingKey(null)
-                .withDeadLetter(new DeadLetterInfo(message.messageId(), reason));
         // Envio antes do ack: falha entre os dois gera duplicata na DLQ, nunca perda (ADR-0005)
-        deadLetterSender.send(copy);
+        deadLetterSender.send(deadLetterCopy(message, reason));
         ack(message);
+    }
+
+    private static OutgoingMessage deadLetterCopy(ReceivedMessage message, String reason) {
+        return OutgoingMessage.copyOf(message).withOrderingKey(null)
+                .withDeadLetter(new DeadLetterInfo(message.messageId(), reason));
+    }
+
+    /**
+     * Um record na última entrega que o receiver vai devolver (lease vencido, fechamento): copia para a DLQ em vez de
+     * deixar o broker arquivar. Sem sender, só o log (como o {@code nack}). Melhor esforço: a cópia sai antes de o record
+     * ser confirmado, então uma falha aqui pode duplicar na DLQ, não perder.
+     *
+     * @return {@code true} quando a cópia foi enviada
+     */
+    private boolean deadLetterLastDelivery(Entry entry) {
+        if (entry.record.deliveryCount().orElse((short) 0) < deliveryCountLimit) {
+            return false;
+        }
+        if (deadLetterSender == null) {
+            LOG.log(System.Logger.Level.ERROR, "Receiver de " + topic + " devolve " + entry.id + " na entrega "
+                    + entry.record.deliveryCount().get() + " do limite " + deliveryCountLimit
+                    + " e não tem sender de DLQ: o broker arquiva o record em silêncio");
+            return false;
+        }
+        try {
+            ReceivedMessage message = KafkaCodec.fromRecord(entry.record, entry.lockedAt, lockDuration, null);
+            deadLetterSender.send(deadLetterCopy(message, LAST_DELIVERY_REASON));
+            return true;
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.ERROR, "Receiver de " + topic + ": não consegui copiar " + entry.id
+                    + " para a DLQ na última entrega; o broker o arquiva", e);
+            return false;
+        }
     }
 
     /**
      * Cópia com a checagem de acesso do {@link #checkAccess}: o share consumer não tem API de metadados, então a
      * checagem usa o {@link Admin} da aplicação (que continua dela e não é fechado aqui).
      */
-    public KafkaShareMessageReceiver withAdmin(Admin admin) {
+    public KafkaShareMessageReceiver withAdmin(Admin admin, String group) {
         this.admin = admin;
+        this.group = group;
         return this;
+    }
+
+    /**
+     * Lê o limite de entregas e o lock reais do share group: um limite declarado maior que o do grupo desligaria a
+     * guarda da última entrega, e o lock de outra duração desalinharia o lease. Usa o do grupo, com aviso. Uma vez por
+     * receiver (e de novo em {@link #checkAccess}); sem {@code Admin} ou sem permissão, fica o declarado.
+     */
+    private void syncGroupConfig() {
+        if (admin == null || group == null) {
+            return;
+        }
+        ConfigResource resource = new ConfigResource(ConfigResource.Type.GROUP, group);
+        try {
+            Config config = admin.describeConfigs(List.of(resource)).all().get(30, TimeUnit.SECONDS).get(resource);
+            ConfigEntry limit = config.get("share.delivery.count.limit");
+            ConfigEntry lockMs = config.get("share.record.lock.duration.ms");
+            lock.lock();
+            try {
+                if (limit != null && limit.value() != null && Integer.parseInt(limit.value()) < deliveryCountLimit) {
+                    LOG.log(System.Logger.Level.WARNING, "Receiver de " + topic + ": o share group " + group
+                            + " tem delivery.count.limit " + limit.value() + ", abaixo do declarado " + deliveryCountLimit
+                            + "; usando o do grupo");
+                    deliveryCountLimit = Integer.parseInt(limit.value());
+                }
+                if (lockMs != null && lockMs.value() != null && Long.parseLong(lockMs.value()) > 0) {
+                    lockDuration = Duration.ofMillis(Long.parseLong(lockMs.value()));
+                }
+            } finally {
+                lock.unlock();
+            }
+        } catch (ExecutionException | TimeoutException | RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "Receiver de " + topic + ": não li a config do share group " + group
+                    + "; ficam o limite e o lock declarados", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** Descreve o tópico pelo {@link Admin} configurado; sem {@code Admin}, só confere que o receiver está aberto. */
@@ -583,6 +681,7 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         if (admin == null) {
             return;
         }
+        syncGroupConfig();
         try {
             admin.describeTopics(List.of(topic)).allTopicNames().get(30, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
@@ -608,6 +707,8 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         keeper.close();
         lock.lock();
         try {
+            // o que está em mãos volta ao grupo quando o lock vence; na última entrega o broker arquivaria em silêncio
+            entries.values().forEach(this::deadLetterLastDelivery);
             entries.clear();
             consumer.close(Duration.ofSeconds(5));
         } finally {
