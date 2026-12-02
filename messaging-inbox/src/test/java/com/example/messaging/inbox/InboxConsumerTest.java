@@ -689,6 +689,57 @@ class InboxConsumerTest {
         assertEquals(List.of("doc-0", "doc-1", "doc-2", "doc-3", "doc-4"), order);
     }
 
+    @Test
+    void virtualThreadsRunWorkersAndLanes() {
+        var virtual = new CopyOnWriteArrayList<Boolean>();
+        for (int i = 0; i < 4; i++) {
+            send("m" + i);
+        }
+        start(withThreads(lanes(2), ThreadKind.VIRTUAL), policy(2, 0), m -> {
+            virtual.add(Thread.currentThread().isVirtual());
+            handled.add(m);
+            return null;
+        }, dlqAndFailed(List.of()));
+
+        await(() -> handled.size() == 4 && messaging.size(MAIN) == 0);
+        assertEquals(List.of(true, true, true, true), virtual);
+    }
+
+    @Test
+    void defaultThreadsArePlatform() {
+        var virtual = new CopyOnWriteArrayList<Boolean>();
+        for (int i = 0; i < 4; i++) {
+            send("m" + i);
+        }
+        assertEquals(ThreadKind.PLATFORM, lanes(2).threads());
+        start(lanes(2), policy(2, 0), m -> {
+            virtual.add(Thread.currentThread().isVirtual());
+            handled.add(m);
+            return null;
+        }, dlqAndFailed(List.of()));
+
+        await(() -> handled.size() == 4 && messaging.size(MAIN) == 0);
+        assertEquals(List.of(false, false, false, false), virtual);
+    }
+
+    @Test
+    void deadLetterPassStaysOnPlatform() {
+        Destinations withPass = new Destinations(() -> messaging.receiver(MAIN), messaging.queueSender(FAILED),
+                messaging.queueSender(DLQ), List.of(), () -> messaging.receiver(DLQ));
+        start(withThreads(lanes(2), ThreadKind.VIRTUAL), policy(2, 0), ok(), withPass);
+
+        // virtual threads never show up in getAllStackTraces: finding the pass thread proves it is a platform one
+        assertTrue(Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(t -> t.getName().equals("inbox-billing-dead-letter") && !t.isVirtual()));
+    }
+
+    private static ConsumerSettings withThreads(ConsumerSettings base, ThreadKind kind) {
+        return new ConsumerSettings(base.consumer(), base.destination(), base.concurrency(), base.maxMessagesPerPoll(),
+                base.pollWait(), base.maxProcessing(), base.shutdownTimeout(), base.ordering(), base.strategy(),
+                base.includeExceptionMessage(), base.keyLanes(), base.deadLetterInterval(), base.deadLetterMaxPerPass(),
+                kind);
+    }
+
     private static ConsumerSettings lanes(int keyLanes) {
         return new ConsumerSettings("billing", MAIN, 1, 10, Duration.ofMillis(100), Duration.ofSeconds(5),
                 Duration.ofSeconds(5), Ordering.RELAXED, DelayedStrategy.AUTO, true, keyLanes);

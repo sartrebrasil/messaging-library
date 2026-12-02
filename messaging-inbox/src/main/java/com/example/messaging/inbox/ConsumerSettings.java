@@ -29,7 +29,17 @@ public record ConsumerSettings(String consumer,
                                boolean includeExceptionMessage,
                                int keyLanes,
                                Duration deadLetterInterval,
-                               int deadLetterMaxPerPass) {
+                               int deadLetterMaxPerPass,
+                               ThreadKind threads) {
+
+    /** Without {@code threads}: platform threads. */
+    public ConsumerSettings(String consumer, String destination, int concurrency, int maxMessagesPerPoll,
+                            Duration pollWait, Duration maxProcessing, Duration shutdownTimeout, Ordering ordering,
+                            DelayedStrategy strategy, boolean includeExceptionMessage, int keyLanes,
+                            Duration deadLetterInterval, int deadLetterMaxPerPass) {
+        this(consumer, destination, concurrency, maxMessagesPerPoll, pollWait, maxProcessing, shutdownTimeout, ordering,
+                strategy, includeExceptionMessage, keyLanes, deadLetterInterval, deadLetterMaxPerPass, ThreadKind.PLATFORM);
+    }
 
     /** Level-3 passes (ADR-0002) with the defaults: every 15 min, up to 100 messages. */
     public ConsumerSettings(String consumer, String destination, int concurrency, int maxMessagesPerPoll,
@@ -40,6 +50,7 @@ public record ConsumerSettings(String consumer,
     }
 
     public ConsumerSettings {
+        threads = threads == null ? ThreadKind.PLATFORM : threads;
         Objects.requireNonNull(consumer, "consumer");
         Objects.requireNonNull(destination, "destination");
         Objects.requireNonNull(pollWait, "pollWait");

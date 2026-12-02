@@ -54,7 +54,7 @@ final class Worker implements Runnable {
         // ADR-0016: concurrency x key-lanes platform threads per consumer, created once per worker
         this.lanePool = settings.keyLanes() > 1
                 ? Executors.newFixedThreadPool(settings.keyLanes(),
-                Thread.ofPlatform().name("inbox-" + settings.consumer() + "-lane-", 0).factory())
+                settings.threads().builder().name("inbox-" + settings.consumer() + "-lane-", 0).factory())
                 : null;
         this.settings = settings;
         this.receiver = receiver;

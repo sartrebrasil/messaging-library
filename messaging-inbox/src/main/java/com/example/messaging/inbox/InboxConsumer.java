@@ -128,7 +128,7 @@ public final class InboxConsumer {
         for (int i = 0; i < settings.concurrency(); i++) {
             MessageReceiver receiver = i == 0 ? firstReceiver : destinations.receivers().get();
             receivers.add(receiver);
-            Thread thread = Thread.ofPlatform()
+            Thread thread = settings.threads().builder()
                     .name("inbox-" + settings.consumer() + "-" + i)
                     .uncaughtExceptionHandler((t, e) -> LOG.log(System.Logger.Level.ERROR,
                             "Consumer " + settings.consumer() + ": worker " + t.getName() + " died", e))
