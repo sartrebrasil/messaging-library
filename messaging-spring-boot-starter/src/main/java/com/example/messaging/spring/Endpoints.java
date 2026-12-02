@@ -52,6 +52,8 @@ public final class Endpoints {
     private static final int KAFKA_DEFAULT_DELIVERY_COUNT_LIMIT = 5;
     /** Com menos, o orçamento da inbox (1 entrega por mensagem mais lease vencido e shutdown) não cabe (ADR-0012). */
     private static final int KAFKA_MIN_DELIVERY_COUNT_LIMIT = 3;
+    /** {@code group.share.max.delivery.count.limit}: o broker arquiva em no máximo 25, e um limite acima disso desliga a guarda do receiver. */
+    private static final int KAFKA_MAX_DELIVERY_COUNT_LIMIT = 25;
 
     private Endpoints() {
     }
@@ -217,6 +219,10 @@ public final class Endpoints {
                 }
             }
             case KAFKA -> {
+                if (d.deliveryCountLimit() != null && d.deliveryCountLimit() > KAFKA_MAX_DELIVERY_COUNT_LIMIT) {
+                    problems.add(prefix + ".delivery-count-limit não passa de " + KAFKA_MAX_DELIVERY_COUNT_LIMIT
+                            + " (group.share.max.delivery.count.limit do broker): acima disso o broker arquiva antes da guarda do receiver");
+                }
                 if (d.deliveryCountLimit() != null && d.deliveryCountLimit() < KAFKA_MIN_DELIVERY_COUNT_LIMIT) {
                     problems.add(prefix + ".delivery-count-limit precisa ser pelo menos " + KAFKA_MIN_DELIVERY_COUNT_LIMIT
                             + ": o broker arquiva o record em silêncio depois do limite e a inbox gasta entregas na "

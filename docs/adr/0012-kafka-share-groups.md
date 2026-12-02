@@ -69,6 +69,10 @@ records em mãos:
   `poll` pode trazer records novos: ficam num buffer e saem no próximo
   `receive`, renovados junto com os demais. Assim o `keepAlive` funciona com o
   worker preso no handler, sem nenhum `receive` no meio.
+- Um `RENEW` que o broker recusa (o lock venceu antes de chegar) volta como erro
+  da partição no `commit`, e o record é descartado do receiver; um renovado que
+  o `poll` não devolve até o fim do lock também é esquecido. O buffer é limitado
+  pelo `max.poll.records` do consumer (padrão 100 no `consumerConfig`).
 - O modo de ack é `explicit`, sempre. `KafkaShareMessageReceiver.consumerConfig`
   recusa `implicit` e força `explicit`.
 - `ack` confirma pelo `ConsumerRecord`; a sobrecarga por offset não funciona
@@ -89,7 +93,8 @@ Para a mensagem não sumir sem passar pela `failed`:
   máximo do broker é 25 (`group.share.max.delivery.count.limit`).
 - A inbox gasta uma entrega por mensagem (1 com `hold` ou `retry-queues`), mais
   o lease vencido e o shutdown. O starter falha no startup com
-  `delivery-count-limit` abaixo de 3.
+  `delivery-count-limit` abaixo de 3 ou acima de 25 (acima do máximo do broker, a
+  guarda do receiver nunca dispararia).
 - Garantia: melhor esforço com folga, como o `delivery-limit` do RabbitMQ. Um
   lease vencido ou shutdown exatamente na última entrega ainda arquiva. O
   receiver avisa quando entrega uma mensagem na última entrega, e o starter

@@ -148,6 +148,43 @@ class DelayRelayTest {
     }
 
     @Test
+    void sendFailuresBackOffInsteadOfSpinning() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        MessageSender broken = new MessageSender() {
+            @Override
+            public SendResult send(OutgoingMessage message) {
+                attempts.incrementAndGet();
+                throw new MessagingException("test", "acesso negado", null, false);
+            }
+
+            @Override
+            public BatchSendResult sendAll(List<OutgoingMessage> messages) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void checkAccess() {
+            }
+
+            @Override
+            public Capabilities capabilities() {
+                return messaging.queueSender("main").capabilities();
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        messaging.queueSender("wait").send(OutgoingMessage.ofText("x"));
+        relay(Duration.ofMillis(50), new RetryQueue.Relay(() -> messaging.receiver("wait"), broken), Clock.systemUTC());
+
+        Thread.sleep(1500);
+
+        // a mensagem volta vencida a cada nack: sem espera seriam centenas de tentativas, gastando as entregas do broker
+        assertTrue(attempts.get() >= 1 && attempts.get() <= 3, "tentativas: " + attempts.get());
+    }
+
+    @Test
     void stopReleasesHeldMessages() throws Exception {
         messaging.queueSender("wait").send(OutgoingMessage.ofText("x"));
         relay(Duration.ofMinutes(10), wiring(), Clock.systemUTC());

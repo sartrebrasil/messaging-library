@@ -62,13 +62,14 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
 
     public static final Duration DEFAULT_LOCK_DURATION = Duration.ofSeconds(30);
     public static final int DEFAULT_DELIVERY_COUNT_LIMIT = 5;
+    /** {@code max.poll.records} que {@link #consumerConfig} usa quando a aplicação não define. */
+    public static final int DEFAULT_MAX_POLL_RECORDS = 100;
 
     /** Motivo do dead letter feito pelo receiver quando um {@code nack} chega na última entrega. */
     static final String LAST_DELIVERY_REASON = "delivery-count-limit";
     private static final System.Logger LOG = System.getLogger(KafkaShareMessageReceiver.class.getName());
     private static final String ACK_MODE = "share.acknowledgement.mode";
     private static final Duration POLL_SLICE = Duration.ofMillis(200);
-    /** Quanto o {@code ack} e o {@code extendLease} esperam o {@code poll} devolver um record renovado. */
     private static final Duration RESURFACE_TIMEOUT = Duration.ofSeconds(10);
     private static final int MAX_BATCH = 500;
 
@@ -83,6 +84,8 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     private final Map<String, Entry> entries = new LinkedHashMap<>();
     private Admin admin;
     private Duration lockDuration;
+    /** Quanto o {@code ack} e o {@code extendLease} esperam o {@code poll} devolver um record renovado. */
+    Duration resurfaceTimeout = RESURFACE_TIMEOUT;
     private long stamps;
     private volatile boolean closed;
     private boolean warnedLastDelivery;
@@ -134,6 +137,8 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
         }
         Map<String, Object> result = new HashMap<>(config);
         result.put(ACK_MODE, "explicit");
+        // limita o que um poll traz para o buffer enquanto o worker está preso num handler (ADR-0012)
+        result.putIfAbsent("max.poll.records", String.valueOf(DEFAULT_MAX_POLL_RECORDS));
         result.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         result.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         return result;
@@ -247,8 +252,13 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
     private void releaseExpiredAndRenewHeld() {
         Instant now = clock.instant();
         boolean acknowledged = false;
+        List<Entry> renewed = new ArrayList<>();
         for (Entry entry : new ArrayList<>(entries.values())) {
             if (entry.renewedPending) {
+                // renovado e nunca devolvido pelo poll: o lock já venceu, o record foi para outro membro ou foi arquivado
+                if (!now.isBefore(entry.lockedAt.plus(lockDuration))) {
+                    entries.remove(entry.id);
+                }
                 continue;
             }
             Instant expires = entry.handed ? entry.leaseExpiresAt : entry.lockedAt.plus(lockDuration);
@@ -265,10 +275,13 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
             } else {
                 entry.renewedPending = true;
                 entry.lockedAt = now;
+                renewed.add(entry);
             }
         }
         if (acknowledged) {
-            commit();
+            // um RENEW recusado (lock vencido antes de chegar) volta como erro da partição, e o record não volta mais
+            Map<String, KafkaException> refused = commitErrors(renewed);
+            renewed.stream().filter(e -> refused.containsKey(e.id)).forEach(e -> entries.remove(e.id));
         }
     }
 
@@ -303,11 +316,11 @@ public final class KafkaShareMessageReceiver implements MessageReceiver {
      * @throws MessagingException os renovados não voltaram a tempo
      */
     private void resurface() {
-        long deadline = System.nanoTime() + RESURFACE_TIMEOUT.toNanos();
+        long deadline = System.nanoTime() + resurfaceTimeout.toNanos();
         while (entries.values().stream().anyMatch(e -> e.renewedPending)) {
             if (System.nanoTime() > deadline) {
                 throw new MessagingException(KafkaErrors.PROVIDER, "poll " + topic
-                        + ": o record renovado não voltou em " + RESURFACE_TIMEOUT, null, true);
+                        + ": o record renovado não voltou em " + resurfaceTimeout, null, true);
             }
             releaseExpiredAndRenewHeld();
             poll(Duration.ofMillis(100));

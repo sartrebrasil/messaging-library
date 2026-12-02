@@ -140,6 +140,9 @@ final class DelayRelay {
                     LOG.log(System.Logger.Level.WARNING, "Consumer " + consumer + ": relay " + delay + " could not "
                             + "forward " + message.messageId() + "; it returns to the band", e);
                     release(receiver, message);
+                    if (!backOff()) {
+                        return;
+                    }
                     continue;
                 }
                 try {
@@ -151,6 +154,19 @@ final class DelayRelay {
             }
         } finally {
             leases.stream().filter(Objects::nonNull).forEach(KeepAlive::close);
+        }
+    }
+
+    /**
+     * The released message comes back already due: without a wait a broken target (an ACL change, a deleted topic)
+     * would spin the band and spend the broker deliveries in seconds. {@code false} when the relay is stopping.
+     */
+    private boolean backOff() {
+        try {
+            stop.sleep(RECEIVE_FAILURE_WAIT);
+            return true;
+        } catch (InterruptedException e) {
+            return false;
         }
     }
 

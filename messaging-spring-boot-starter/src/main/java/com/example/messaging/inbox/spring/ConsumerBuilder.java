@@ -133,7 +133,7 @@ final class ConsumerBuilder {
         for (int i = 0; i < c.queues().size(); i++) {
             InboxConfig.QueueBand q = c.queues().get(i);
             MessageSender band = destinations.sender(c.name() + ".retry." + i, c.provider(), copy(q.destination()));
-            queues.add(new RetryQueue(q.delay(), band, q.relay() ? relay(c, i, q) : null));
+            queues.add(new RetryQueue(q.delay(), band, q.relay() ? relay(c, i, q, deadLetter) : null));
         }
         // level 3 (ADR-0002): the passes read the DLQ under the name of its sender, so metrics and health group them
         Supplier<MessageReceiver> deadLetterReceivers = readableDeadLetter(c)
@@ -151,12 +151,12 @@ final class ConsumerBuilder {
      * destination. Receivers are opened by the relay thread, one for the band; the sender is the starter's, never closed
      * by the inbox.
      */
-    private RetryQueue.Relay relay(InboxConfig.Consumer c, int index, InboxConfig.QueueBand band) {
+    private RetryQueue.Relay relay(InboxConfig.Consumer c, int index, InboxConfig.QueueBand band, MessageSender deadLetter) {
         Endpoint source = new Endpoint(band.destination(), band.source(), null, c.endpoint().options());
         MessageSender target = destinations.sender(c.name() + ".retry." + index + ".target", c.provider(),
                 new Endpoint(c.endpoint().destination(), null, null, null));
         return new RetryQueue.Relay(
-                () -> destinations.receiver(c.name() + ".retry." + index + ".relay", c.provider(), source, null), target);
+                () -> destinations.receiver(c.name() + ".retry." + index + ".relay", c.provider(), source, deadLetter), target);
     }
 
     /**

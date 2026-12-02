@@ -420,7 +420,7 @@ SecurityFilterChain actuator(HttpSecurity http) throws Exception {
   faixa, que lê o tópico da faixa pelo share group `source` (padrão `<receiver>.retry.<atraso>`, por exemplo
   `faturamento.retry.30s`), espera até `enqueuedAt + atraso` segurando o lease com `keepAlive` e copia a mensagem para o
   tópico principal. Mensagem já vencida (depois de uma queda) vai na hora. Falha no envio devolve a mensagem à faixa; no
-  shutdown, o relay devolve o que segura. O grupo da faixa precisa do limite de entregas no máximo (25): o relay
+  shutdown, o relay devolve o que segura. Depois de uma falha no envio, espera 1 s antes de tentar de novo. O grupo da faixa precisa do limite de entregas no máximo (25): o relay
   devolve com `nack(0)`.
 
   ```yaml
@@ -435,8 +435,9 @@ SecurityFilterChain actuator(HttpSecurity http) throws Exception {
         - { delay: 5m,  destination: pedidos-retry-5m,  relay: true }
   ```
 
-  A vazão de uma faixa é limitada pelos locks que o relay segura ao mesmo tempo (`max-messages-per-poll` do receiver) e
-  cada um precisa de um `RENEW` até vencer; mantenha as faixas curtas (o loadtest só exercitou 1 s).
+  A vazão de uma faixa é limitada pelos locks que o relay segura ao mesmo tempo (o `max-messages-per-poll` do receiver e,
+  no Kafka, os records que cada `poll` extra do `keepAlive` traz, até `max.poll.records`, padrão 100) e cada um precisa
+  de um `RENEW` até vencer; mantenha as faixas curtas (o loadtest só exercitou 1 s).
 
 A lib não cria filas. Para cada receiver, crie a fila principal, a `failed` e, se usar, a DLQ e as filas de retry.
 
@@ -462,7 +463,8 @@ Com o Service Bus ou o Artemis em `broker-delay`, suba `MaxDeliveryCount`/`max-d
 No Kafka, o limite é de arquivamento silencioso, então o adapter o substitui por dead letter: um `nack` numa mensagem
 com `deliveryCount` igual ou maior que o limite do receiver (`options.delivery-count-limit`, padrão 5) vira
 `deadLetter` com o motivo `delivery-count-limit`, em vez de devolver. Isso cobre o `nack(0)` do nível 1 esgotado, o do
-passe de nível 3, o do redrive e o do relay. Os share groups da DLQ e da `failed` não têm sender de DLQ e precisam de
+passe de nível 3, o do redrive e o do relay (o receiver da faixa usa a `dead-letter` do consumer; sem ela, o broker
+arquiva em silêncio na última entrega). Os share groups da DLQ e da `failed` não têm sender de DLQ e precisam de
 limite alto: configure o máximo do broker (25), senão os passes que devolvem com `nack(0)` arquivam a mensagem. O
 starter recusa `delivery-count-limit` abaixo de 3, e `messaging.receive.last.delivery` conta as mensagens entregues na
 última entrega. A garantia é de melhor esforço com folga: lease vencido ou shutdown exatamente na última entrega ainda

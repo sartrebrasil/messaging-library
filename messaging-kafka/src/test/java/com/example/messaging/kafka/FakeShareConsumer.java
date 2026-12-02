@@ -60,6 +60,10 @@ final class FakeShareConsumer implements ShareConsumer<byte[], byte[]> {
     volatile Runnable onPoll = () -> { };
     final List<String> actions = new ArrayList<>();
     int polls;
+    /** O broker entrega o record vencido a outro membro: este consumer nunca mais o vê. */
+    volatile boolean stealExpired;
+    /** O poll nunca devolve os records renovados. */
+    volatile boolean neverResurface;
     int commits;
 
     FakeShareConsumer(String topic, Duration lock, InstantSource clock) {
@@ -103,7 +107,17 @@ final class FakeShareConsumer implements ShareConsumer<byte[], byte[]> {
             }
             List<ConsumerRecord<byte[], byte[]>> out = new ArrayList<>();
             for (Slot slot : slots.values()) {
-                if (slot.state == State.RENEWED) {
+                if (slot.state == State.RENEWED && neverResurface) {
+                    continue;
+                }
+                if (slot.state == State.RENEWED && !now.isBefore(slot.lockedUntil)) {
+                    // o lock renovado venceu antes do poll devolvê-lo: é uma entrega nova
+                    slot.deliveryCount++;
+                    slot.state = State.DELIVERED;
+                    slot.pendingAction = null;
+                    slot.lockedUntil = now.plus(lock);
+                    out.add(record(slot));
+                } else if (slot.state == State.RENEWED) {
                     slot.state = State.DELIVERED;
                     slot.pendingAction = null;
                     out.add(record(slot));
@@ -172,7 +186,11 @@ final class FakeShareConsumer implements ShareConsumer<byte[], byte[]> {
             if (expired) {
                 error = Optional.of(new InvalidRecordStateException("The record state is invalid."));
                 // o lock venceu: o record já está disponível de novo para quem pedir
-                slot.state = null;
+                if (stealExpired) {
+                    slots.remove(slot.offset);
+                } else {
+                    slot.state = null;
+                }
                 continue;
             }
             switch (action) {

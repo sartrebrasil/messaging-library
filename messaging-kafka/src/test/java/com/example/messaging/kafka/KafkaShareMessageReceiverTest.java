@@ -341,4 +341,39 @@ class KafkaShareMessageReceiverTest {
 
         assertEquals(List.of("RELEASE:0"), consumer.actions);
     }
+
+    @Test
+    void renewRefusedByTheBrokerDropsTheRecordInsteadOfWedgingTheReceiver() {
+        consumer.stealExpired = true;
+        consumer.add("a");
+        ReceivedMessage m = receive().getFirst();
+        consumer.expireLock(0); // o lock venceu no broker antes do RENEW chegar
+
+        long start = System.nanoTime();
+        assertThrows(LeaseExpiredException.class, () -> receiver.extendLease(m, LOCK));
+        assertTrue(Duration.ofNanos(System.nanoTime() - start).compareTo(Duration.ofSeconds(2)) < 0,
+                "não espera o resurface de um record que o broker já deu a outro");
+        // o receiver segue de pé: um record novo é entregue e confirmado
+        consumer.add("b");
+        ReceivedMessage next = receive().getFirst();
+        receiver.ack(next);
+        assertThrows(LeaseExpiredException.class, () -> receiver.ack(m));
+    }
+
+    @Test
+    void renewedRecordThatNeverComesBackAgesOut() {
+        receiver.resurfaceTimeout = Duration.ofMillis(200);
+        consumer.neverResurface = true;
+        consumer.add("a");
+        ReceivedMessage m = receive().getFirst();
+        assertThrows(com.example.messaging.MessagingException.class, () -> receiver.extendLease(m, LOCK));
+
+        clock.advance(LOCK.plusSeconds(1));
+        consumer.neverResurface = false;
+        // depois do lock o record renovado é esquecido: o que volta é uma entrega nova, e a antiga não vale mais
+        ReceivedMessage again = receive().getFirst();
+        assertEquals("a", again.bodyAsString());
+        assertThrows(LeaseExpiredException.class, () -> receiver.ack(m));
+        receiver.ack(again);
+    }
 }

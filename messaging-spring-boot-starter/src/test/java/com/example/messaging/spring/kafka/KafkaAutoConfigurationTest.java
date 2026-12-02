@@ -125,6 +125,16 @@ class KafkaAutoConfigurationTest {
     }
 
     @Test
+    void deliveryCountLimitAboveTheBrokerMaximumFailsStartup() {
+        List<String> problems = new ArrayList<>();
+        Endpoints.resolve("messaging.receivers.faturamento", "kfk", new KafkaProvider(Type.KAFKA, Map.of()),
+                new Endpoint("pedidos", "faturamento", null, options(50)), true, problems);
+
+        // o broker arquiva em no máximo 25: com 50 a guarda do receiver nunca dispararia
+        assertThat(problems).anyMatch(p -> p.contains("delivery-count-limit") && p.contains("25"));
+    }
+
+    @Test
     void receivingNeedsAShareGroup() {
         List<String> problems = new ArrayList<>();
         Endpoints.resolve("messaging.receivers.faturamento", "kfk", new KafkaProvider(Type.KAFKA, Map.of()),

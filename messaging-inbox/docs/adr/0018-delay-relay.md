@@ -33,12 +33,15 @@ o destino principal. Sem `relay`, nada muda (o Rabbit segue com TTL).
   `deduplicationId`) ao destino principal e depois `ack`.
 - Cada faixa tem atraso fixo, então as mensagens chegam quase em ordem de
   vencimento e o relay espera sempre a mais antiga.
-- Falha no envio: `nack(0)`; a mensagem volta à faixa e a próxima tentativa
-  repete. Falha no `ack` depois do envio: log; a mensagem pode ser
+- Falha no envio: `nack(0)` e uma espera de 1 s antes da próxima; a mensagem
+  volta à faixa já vencida, e sem a espera um destino quebrado (ACL trocada,
+  tópico apagado) giraria a faixa e gastaria as entregas do broker em segundos. Falha no `ack` depois do envio: log; a mensagem pode ser
   encaminhada duas vezes, nunca zero. A idempotência da inbox absorve.
 - `stop`: para de receber e devolve as seguradas com `nack(0)`. Gasta uma
-  entrega; a proteção do adapter Kafka (`nack` na última entrega vira dead
-  letter) cobre a última.
+  entrega. O receiver da faixa recebe o sender de DLQ do consumer (quando há
+  `dead-letter`): a proteção do adapter Kafka (`nack` na última entrega vira
+  dead letter) cobre a última. Sem `dead-letter`, o broker arquiva em silêncio
+  na última entrega.
 - O relay não toca no handler do usuário.
 
 ## Consequências
@@ -46,8 +49,10 @@ o destino principal. Sem `relay`, nada muda (o Rabbit segue com TTL).
 - Vazão de uma faixa = records seguros por vez ÷ atraso. Cada record seguro
   é um lock do grupo (`group.share.partition.max.record.locks` no Kafka) e
   cada lock precisa de `RENEW` até vencer. O spike F10 não conseguiu medir o
-  limite (o `RENEW` devolve o record no `poll`; ver o spike). O relay usa
-  `max-messages-per-poll` do consumer como teto de records seguros por vez; o
+  limite (o `RENEW` devolve o record no `poll`; ver o spike). O relay recebe até
+  `max-messages-per-poll` por `receive`, mas o `keepAlive` do Kafka renova também o que
+  cada `poll` extra traz (limitado por `max.poll.records`, padrão 100 no
+  `consumerConfig`); o
   README da inbox limita o atraso das faixas no Kafka a o que o loadtest
   sustentar.
 - Atrasos maiores que o lock do grupo dependem do `RENEW` do `keepAlive`
